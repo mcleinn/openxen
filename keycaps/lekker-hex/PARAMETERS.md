@@ -1,0 +1,84 @@
+# lekker-hex keycaps
+
+Hexagon keycaps for the Wooting Lekker Tikken switches (MX cross stem) of the openxen module. They fit its key
+grid: 19.2 mm pitch in a row, rows 19.2 mm apart, every second row shifted by 9.6 mm. This folder holds only the
+STL files. The plain keycap was made with Riskable's
+[Keycap Playground](https://github.com/riskable/keycap_playground) (OpenSCAD, commit `8c16a84`), using the
+settings below. Keycap Playground has no licence, so its files are not copied here.
+
+| File | What |
+| --- | --- |
+| `lekker_hex.stl` | plain keycap |
+| `lekker_hex_level.stl` | keycap for the sloped board |
+
+Both are in print orientation: top face on the bed, stem up, no supports.
+
+## Plain keycap: Keycap Playground settings
+
+Start from `keycap_playground.scad` and change these values. Everything not listed keeps its default.
+
+| Setting | Playground default | lekker-hex | Result |
+| --- | --- | --- | --- |
+| `KEY_PROFILE` | | `""` | no profile preset |
+| `POLYGON_EDGES` | 4 | 6 | hexagon |
+| `KEY_UNIT` | 19.05 | 19.2 | the openxen key pitch |
+| `BETWEENSPACE` | 0.8 | 1.0 | 1.0 mm gap to all six neighbours (with the grid outline below) |
+| `KEY_HEIGHT` | 9 | 7 | 3 mm head + 4 mm rim |
+| `KEY_TOP_DIFFERENCE` | 5 | 1 | top 0.5 mm narrower on every side |
+| `DISH_DEPTH` | 1 | 0 | flat top |
+| `CORNER_RADIUS` | | 1 | |
+| `CORNER_RADIUS_CURVE` | 3 | 1 | |
+| `STEM_TYPE` | `box_cherry` | `round_cherry` | |
+| `STEM_HEIGHT` | | 4 | 4 mm socket |
+| `STEM_INSET` | 1 | 0 | the socket's end is level with the rim (`KEY_HEIGHT` - 3 - `STEM_HEIGHT`) |
+| `STEM_SIDE_SUPPORTS` | `[0,1,0,0]` | `[0,0,0,0]` | |
+| `STEM_SIDES_WALL_THICKNESS` | 0.8 | 0 | wall 1.0 mm (`WALL_THICKNESS` 0.45 × 2.25) |
+| `KEY_ROTATION` | `[0,110.1,90]` | `[0,180,0]` print, `[0,0,0]` mounted | top face on the bed |
+
+The rim reaches 4 mm below the head, to catch the light from the switch's light shaft. Tested on a real Lekker
+Tikken on 2026-11-25 (0.4 mm nozzle, PLA): the cross fits, and rims of 2, 4, 5 and 6 mm all went on. A 6 mm rim
+can get stuck when pressed deeply, so the rim stays at 4 mm.
+
+### The outline: the key grid's cell, not a regular hexagon
+
+A Playground hexagon is regular, with its flat sides facing north and south. The openxen grid needs the cell of
+the key grid instead: 18.2 mm east-west and 22.65 mm north-south, with a corner pointing north and the same
+1.0 mm gap on all six edges. For this, `rpoly` in the Playground's `utils.scad` was changed:
+
+- **Corner to the north:** a hexagon starts at 90° instead of the 45° upstream uses for every polygon.
+- **The grid's cell:** with `$hex_grid = [19.2, 19.2]` (pitch in a row, distance of the rows) set by the entry
+  file, a hexagon is drawn as the cell of that grid, moved inwards by the same amount on all six edges. `d` is
+  the width across the two vertical edges, so the gap to every neighbour is pitch − `d`. The top and bottom
+  outlines are joined with `hull()`:
+
+```openscad
+module grid_hex(d, r) {
+    px = $hex_grid[0];
+    py = $hex_grid[1];
+    y_top = (px*px/4 + py*py) / (2*py);     // corner on the Y axis
+    y_side = (py*py - px*px/4) / (2*py);    // corners on the vertical edges
+    offset(r=r) offset(delta=-((px - d)/2 + r))
+        polygon([[0,y_top], [px/2,y_side], [px/2,-y_side], [0,-y_top], [-px/2,-y_side], [-px/2,y_side]]);
+}
+```
+
+## Keycap for the sloped board
+
+The board is mounted sloping: about 25° rising to the back, and 15° with the left edge lower. This keycap turns
+its top back towards level, so the player presses more or less from above. It is a separate OpenSCAD model, not
+a Playground setting. It uses the outline above, and as its stem the tested socket of the plain keycap.
+
+| Value | Setting |
+| --- | --- |
+| Top | flat, 1 mm shell, tilted against the board by 16.25° north-south (south end higher) and 11.25° east-west (west end higher); its lowest point 3 mm above the socket ceiling |
+| Walls | 1.0 mm, the grid outline (18.2 mm across the vertical edges at the rim, 17.2 at the top, tapering between 4 mm below and 3 mm above the socket ceiling), parallel to the switch axis, so the gaps are those of the plain keycap and a pressed key slides straight down |
+| Rim | 3.54 mm below the socket ceiling at the key centre, 0.191 mm deeper per mm towards the north: shallow at the front, where the walls pass the corners of the switch housing, deep at the back, where the light shaft is |
+| Notches | the two back shoulders (\|x\| > 4.3 mm, y > 5.0 mm) cut back to 2.2 mm rim depth, clear of the housing corners near (±7, 7) |
+| Corners | radius 1 mm |
+
+## Printing
+
+Bambu Lab A1 mini, 0.4 mm nozzle, 0.12 mm layers, Textured PEI plate. Brim: outer only, 4 mm wide with a 0.2 mm
+gap. Octagram spiral for sparse and internal solid infill (visible in translucent filament). Up to 42 plain
+keycaps fit on one plate. The plain keycap was printed in PLA (bed 60 °C, 10 keycaps in 50 min, 10 g); the sloped
+board's keycaps in PETG, 36 to a plate.
