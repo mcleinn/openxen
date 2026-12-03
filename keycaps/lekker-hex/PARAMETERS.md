@@ -78,6 +78,9 @@ a Playground setting. It uses the outline above, and as its stem the tested sock
 
 ## Printing
 
+Recommended filament: translucent PLA (for example colorFabb PLA/PHA Milky White) or translucent PETG, so the
+key's LED shines through the keycap.
+
 Bambu Lab A1 mini, 0.4 mm nozzle, 0.12 mm layers, Textured PEI plate. Brim: outer only, 4 mm wide with a 0.2 mm
 gap. Octagram spiral for sparse and internal solid infill (visible in translucent filament). Up to 42 plain
 keycaps fit on one plate. The plain keycap was printed in PLA (bed 60 °C, 10 keycaps in 50 min, 10 g); the sloped
