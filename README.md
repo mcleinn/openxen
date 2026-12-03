@@ -11,6 +11,8 @@ Successor of [freexen](https://github.com/mcleinn/freexen) (DIY printed switches
 - [openxen-aitutor](https://github.com/mcleinn/openxen-aitutor): a video-call tutor (MCP client) that teaches at the keyboard through openxen's tutor (MCP server)
 - [freexen](https://github.com/mcleinn/freexen): the predecessor, superseded by openxen + xentool; its [case files](https://github.com/mcleinn/freexen/tree/main/xenCase) are still useful
 
+**In this repository:**
+
 - `PROJECT_PLAN.md` — the plan, decisions and gates (read this first)
 - `docs/` — our documents (provenance, verification notes, user inputs)
 - `layout/` — machine-readable module specification and the generators built on it
