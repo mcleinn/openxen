@@ -4,6 +4,14 @@ Custom Hall-effect microtonal hex keyboard: five identical 56-key Lumatone-shape
 
 Successor of [freexen](https://github.com/mcleinn/freexen) (DIY printed switches, one Teensy) and of the Wooting/Exquis software-only approach.
 
+## Related projects
+
+| Project | Role |
+| --- | --- |
+| [xentool](https://github.com/mcleinn/xentool) | the program that plays the modules: reads the key depth, sends notes to the synthesizer, drives the LEDs, and offers the HTTP API the tutor uses |
+| [openxen-aitutor](https://github.com/mcleinn/openxen-aitutor) | a video-call tutor (English or German) that teaches at the keyboard through this repository's tutor MCP server (`host/tutor`) and its teaching skill (`.claude/skills/openxen-tutor`); currently needs a local GPU |
+| [freexen](https://github.com/mcleinn/freexen) | the predecessor: the case, the Lumatone layout presets and the module outline this keyboard keeps |
+
 - `PROJECT_PLAN.md` — the plan, decisions and gates (read this first)
 - `docs/` — our documents (provenance, verification notes, user inputs)
 - `layout/` — machine-readable module specification and the generators built on it
