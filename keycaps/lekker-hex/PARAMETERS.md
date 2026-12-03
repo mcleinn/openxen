@@ -81,7 +81,46 @@ a Playground setting. It uses the outline above, and as its stem the tested sock
 Recommended filament: translucent PLA (for example colorFabb PLA/PHA Milky White) or translucent PETG, so the
 key's LED shines through the keycap.
 
-Bambu Lab A1 mini, 0.4 mm nozzle, 0.12 mm layers, Textured PEI plate. Brim: outer only, 4 mm wide with a 0.2 mm
-gap. Octagram spiral for sparse and internal solid infill (visible in translucent filament). Up to 42 plain
-keycaps fit on one plate. The plain keycap was printed in PLA (bed 60 °C, 10 keycaps in 50 min, 10 g); the sloped
-board's keycaps in PETG, 36 to a plate.
+### Settings that worked
+
+These are taken from the sliced plates we printed, on a Bambu Lab A1 mini in Bambu Studio. They are the
+"0.12mm Fine @BBL A1M" process with the changes below, and the generic PLA or PETG filament profile.
+
+**Both filaments:**
+
+| Setting | Value |
+| --- | --- |
+| Printer, nozzle | Bambu Lab A1 mini, 0.4 mm |
+| Plate | Textured PEI |
+| Layer height | 0.12 mm (first layer 0.2 mm) |
+| Walls, top and bottom shells | 2 walls; 5 top and 5 bottom layers |
+| Infill | 15 %, **octagram spiral** for sparse and internal solid infill (the spiral shows through translucent filament) |
+| Brim | outer only, 4 mm wide, 0.2 mm gap to the part |
+| Supports | none (printed top face down, stem up) |
+| Orientation | as in the STL files |
+
+**PLA and PETG:**
+
+| Setting | PLA | PETG |
+| --- | --- | --- |
+| Filament profile | Generic PLA @BBL A1M | Generic PETG @BBL A1M |
+| Nozzle temperature | 220 °C | **255 °C** |
+| Plate temperature | 60 °C | 70 °C |
+| Part cooling fan | 60–80 % | **10–30 %**, overhangs 40 % |
+| Outer / inner wall speed | 200 / 350 mm/s | **60 / 100 mm/s** |
+| Max. volumetric speed | 12 mm³/s | 8 mm³/s |
+| Flow ratio | 0.98 | 1.0 |
+| Min. layer time | profile default | 15 s |
+
+The bold PETG values replaced a first test at 245 °C with 40–90 % fan, fast walls and flow 0.95. The plate of 36
+sloped-board keycaps was printed with the values above.
+
+**What a plate takes:**
+
+| Plate | Time | Filament |
+| --- | --- | --- |
+| 10 plain keycaps, PLA | 50 min | 10 g |
+| 36 sloped-board keycaps, PLA | 3 h 27 min | 44 g |
+| 36 sloped-board keycaps, PETG | 4 h 28 min | 46 g |
+
+Up to 42 plain keycaps fit on one plate, with about 10 mm margin to the edge of the bed.
