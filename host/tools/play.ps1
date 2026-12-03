@@ -57,7 +57,7 @@ $Layouts  = Join-Path $Repo "build\layouts"   # .otn converted from the freexen 
 $Wtn      = "wtn\edo$Edo.wtn"
 $Panic    = Join-Path $PSScriptRoot 'midi_panic.py'
 $Window   = 'openxen'                          # the Windows Terminal window all tabs go to
-$Tabs     = $false                             # one window with tabs: use play.bat in the repository root (this script's own tab mode opened several windows)
+$Tabs     = $false                             # one window with tabs: use scripts\windows\play.bat (this script's own tab mode opened several windows)
 if ($All) { $Mridangam = $true; $Tabla = $true; $Tanpura = $true }
 
 function Start-Part([string]$Title, [string]$Exe, [string[]]$Arguments, [string]$Dir, [switch]$Minimized) {

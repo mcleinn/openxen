@@ -102,7 +102,7 @@ class Studio:
         try:
             r = requests.request(method, self.base_url + path, json=json, timeout=self.timeout)
         except requests.RequestException as e:
-            raise StudioError("the piano studio is not running: start it (play-studio.bat, or the studio tab of play.bat)") from e
+            raise StudioError("the piano studio is not running: start it (on the Pi it is the service xentool-openxen-studio; on Windows scripts/windows/play-studio.bat)") from e
         if r.status_code >= 400:
             raise StudioError(f"the piano studio refused: {r.text.strip()[:200]}")
         return r.json()

@@ -1,5 +1,5 @@
 @echo off
-REM One tab of the session that play.bat opens in Windows Terminal (same pattern as xentool's
+REM One tab of the session that scripts\windows\play.bat opens in Windows Terminal (same pattern as xentool's
 REM scripts\_run-all-*.bat): each tab waits its turn, then runs one program in the foreground.
 REM   play_tab.bat piano | studio | xenharm | xentool <layout.otn> | mridangam | tabla | tanpura | tutor | status
 REM Values come as arguments, not as environment variables: a tab is started by the terminal and does

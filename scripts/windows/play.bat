@@ -15,8 +15,8 @@ REM lose its audio output without showing it; a fresh start avoids that.
 REM The tabs are opened with one call, as xentool's scripts\run-all-*.bat do; each tab waits its turn
 REM (host\tools\play_tab.bat). Without Windows Terminal each program gets a window of its own.
 setlocal EnableDelayedExpansion
-set "REPO=%~dp0"
-set "TAB=%~dp0host\tools\play_tab.bat"
+for %%I in ("%~dp0..\..") do set "REPO=%%~fI\"
+set "TAB=%REPO%host\tools\play_tab.bat"
 set "EDO=31"
 if /i not "%~1"=="" if /i not "%~1"=="stop" set "EDO=%~1"
 

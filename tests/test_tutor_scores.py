@@ -6,6 +6,7 @@ made up here: one staff, two bars in 3/4 with a key signature of one sharp. The 
 is third-party material outside the repository and is only read if it is there."""
 from __future__ import annotations
 
+import os
 import sys
 from fractions import Fraction as F
 from pathlib import Path
@@ -15,7 +16,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 from tutor.scores import musescore_pdf as mp  # noqa: E402
 
-REAL_PDF = Path(r"C:\Users\tobia\Desktop\Microtonal\Don't Take Five (Woyten) 16edo.pdf")
+# the real score (private reference material): its path in OPENXEN_TEST_SCORE_PDF, else the test is skipped
+REAL_PDF = Path(os.environ.get("OPENXEN_TEST_SCORE_PDF") or "no-score-given")
 LINES = [100.0, 104.0, 108.0, 112.0, 116.0]          # a staff, top line first, 4 units per space
 
 

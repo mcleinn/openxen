@@ -153,8 +153,8 @@ class Trace:
 
         levels = self.meter.levels(seconds)
         if levels is None:
-            out["sound"] = ("the piano's output meter does not answer: the piano must be started by play.bat "
-                            "(through host/synth/sc_start.scd)")
+            out["sound"] = ("the piano's output meter does not answer: the piano must be started through host/synth/sc_start.scd "
+                            "(the Pi's service does; on Windows scripts/windows/play.bat)")
             return out
         step = max(0.1, round(seconds / SOUND_POINTS / 0.05) * 0.05)
         bins: dict[int, list[tuple[float, float, float]]] = {}

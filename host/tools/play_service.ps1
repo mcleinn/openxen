@@ -1,6 +1,6 @@
 <#
 Restart one service without disturbing the rest of the playing session.
-Called by the root play-<service>.bat files; -Stop stops without restarting.
+Called by scripts\windows\play-<service>.bat; -Stop stops without restarting.
 Dependencies must already be running (for example, piano before xentool).
 #>
 param(
