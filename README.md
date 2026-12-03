@@ -1,16 +1,15 @@
 # openxen
 
+**Related projects:**
+
+- [openxen](https://github.com/mcleinn/openxen): the keyboard itself (module hardware, firmware, layouts) and the tutor MCP server (this repository)
+- [xentool](https://github.com/mcleinn/xentool): the program that plays it (and Exquis and Wooting controllers): notes, tuning, LEDs, and the API the tutor uses
+- [openxen-aitutor](https://github.com/mcleinn/openxen-aitutor): a video-call tutor that teaches at the keyboard through openxen's tutor
+- [freexen](https://github.com/mcleinn/freexen): the predecessor, superseded by openxen + xentool; its [case files](https://github.com/mcleinn/freexen/tree/main/xenCase) are still useful
+
 Custom Hall-effect microtonal hex keyboard: five identical 56-key Lumatone-shaped modules with Wooting Lekker Tikken switches, one AT32F405 per module, analog key depth streamed to [xentool](https://github.com/mcleinn/xentool).
 
 Successor of [freexen](https://github.com/mcleinn/freexen) (DIY printed switches, one Teensy) and of the Wooting/Exquis software-only approach.
-
-## Related projects
-
-| Project | Role |
-| --- | --- |
-| [xentool](https://github.com/mcleinn/xentool) | the program that plays the modules: reads the key depth, sends notes to the synthesizer, drives the LEDs, and offers the HTTP API the tutor uses |
-| [openxen-aitutor](https://github.com/mcleinn/openxen-aitutor) | a video-call tutor (English or German) that teaches at the keyboard through this repository's tutor MCP server (`host/tutor`) and its teaching skill (`.claude/skills/openxen-tutor`); currently needs a local GPU |
-| [freexen](https://github.com/mcleinn/freexen) | the predecessor: the case, the Lumatone layout presets and the module outline this keyboard keeps |
 
 - `PROJECT_PLAN.md` — the plan, decisions and gates (read this first)
 - `docs/` — our documents (provenance, verification notes, user inputs)
@@ -18,7 +17,7 @@ Successor of [freexen](https://github.com/mcleinn/freexen) (DIY printed switches
 - `hardware/` — KiCad project for the module PCB (derived from HE60, GPL-3.0)
 - `firmware/` — libhmk-derived firmware for the module (GPL-3.0)
 - `host/` — protocol reference code, bring-up tools, and the tutor: an MCP server that lets a language model teach at the keyboard (`docs/tutor.md`)
-- `case/` — deltas against the freexen case
+- `case/` — deltas against the [freexen case](https://github.com/mcleinn/freexen/tree/main/xenCase) (frame, module top plate and bottom; the modules keep the freexen outline)
 - `keycaps/` — printed keycaps: STLs of the hexagon keycap, plain and for a sloped board, with their Keycap Playground parameters
 - `scripts/windows/` — starting a playing session on a Windows PC (normally everything runs on the Raspberry Pi, `docs/pi.md`)
 - `reference/` — third-party clones, datasheets and photos; **not part of the repository** (see `.gitignore`)
