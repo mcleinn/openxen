@@ -30,3 +30,6 @@ host/tutor/state/
 
 # machine-specific Claude Code skill (Pi address and key)
 .claude/skills/pi-sync/
+
+# the production files of the ordered board revision are kept (hardware/fab/rev1)
+!hardware/fab/rev1/openxen-m56.zip

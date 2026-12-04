@@ -52,7 +52,10 @@ with the test suite. Any failure stops it (`docs/testing.md`).
 
 ### 1. Order at JLCPCB (assembled)
 
-**Make the production files:**
+**To order exactly the boards that were built and work,** upload the files in `hardware/fab/rev1/` (Gerbers, BOM, CPL)
+and skip making them. Its README says how they relate to the first order.
+
+**Or make the production files from the sources:**
 
 ```
 python hardware/fab/make_fab.py
