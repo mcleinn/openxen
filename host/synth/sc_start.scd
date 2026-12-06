@@ -92,6 +92,19 @@ OSCdef(\openxenLevelsQuery, { |msg, time, addr|
 // speakers for at most that long (0 = sound again now) while the meter goes on measuring what
 // would have sounded. Answered with /openxen/mute.reply <1 if the meter is there, else 0>. The mute
 // always ends by itself, so a tutor that dies mid-preview cannot leave the piano silent.
+// Balance: /openxen/balance <-1..1> on any port of this sclang (-1 left only, 0 centre, 1 right
+// only). Only the weaker side is turned down, nothing is boosted. Kept in build/run/balance.txt
+// (one number, read at start; written by host/tools/balance.py), answered with
+// /openxen/balance.reply <balance>. The meter measures before it.
+~openxenBalance = if(File.exists(runDir +/+ "balance.txt")) {
+    File.readAllString(runDir +/+ "balance.txt").asFloat.clip(-1, 1)
+} { 0 };
+OSCdef(\openxenBalance, { |msg, time, addr|
+    ~openxenBalance = (msg[1] ? 0).asFloat.clip(-1, 1);
+    ~openxenMeterSynth !? { |m| m.set(\balance, ~openxenBalance) };
+    "% balance %".format(name, ~openxenBalance.round(0.01)).postln;
+    addr.sendMsg('/openxen/balance.reply', ~openxenBalance);
+}, '/openxen/balance');
 ~openxenMuteGen = 0;
 OSCdef(\openxenMute, { |msg, time, addr|
     var secs = (msg[1] ? 0).asFloat.clip(0, 120), gen;
@@ -114,7 +127,7 @@ OSCdef(\openxenMute, { |msg, time, addr|
 ~openxenWatchdog = thisProcess.platform.name == \linux;
 fork {
     var meterServer, meterPid, lostSince;
-    SynthDef(\openxenMeter, { |rate = 20, mute = 0|
+    SynthDef(\openxenMeter, { |rate = 20, mute = 0, balance = 0|
         var in = In.ar(0, 2);
         var sig = Mix(in) * 0.5;
         var trig = Impulse.kr(rate);
@@ -126,7 +139,9 @@ fork {
         var rms = A2K.kr(LPF.ar(sig.squared, 8).max(0).sqrt);
         var centroid = SpecCentroid.kr(FFT(LocalBuf(1024), sig));
         SendReply.kr(trig, '/openxen/level', [level, rms, centroid]);
-        ReplaceOut.ar(0, in * (1 - mute.lag(0.02)));     // measured above, silenced here
+        // measured above; balanced and silenced here
+        balance = balance.lag(0.05);
+        ReplaceOut.ar(0, in * (1 - mute.lag(0.02)) * [(1 - balance).min(1), (1 + balance).min(1)]);
     }).add;
     loop {
         var srv = Server.all.detect { |x| x.serverRunning };
@@ -135,7 +150,7 @@ fork {
             if(srv.serverRunning) {
                 SynthDescLib.global[\openxenMeter].def.send(srv);
                 srv.sync;
-                ~openxenMeterSynth = Synth(\openxenMeter, target: Group.after(srv.defaultGroup));
+                ~openxenMeterSynth = Synth(\openxenMeter, [\balance, ~openxenBalance], target: Group.after(srv.defaultGroup));
                 meterServer = srv; meterPid = srv.pid;
                 "% output meter on".format(name).postln;
             };

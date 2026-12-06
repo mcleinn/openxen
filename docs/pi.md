@@ -81,6 +81,13 @@ After changes are pushed: `git pull` in `~/openxen` (then `systemctl --user rest
 the services and layouts still match the repository's (`pi_setup.sh` without `--check` brings them in line);
 the kits are not pulled - copy them again when they change.
 
+## Balance
+
+`python3 host/tools/balance.py 0.2` moves the sound of the piano, tanpura, mridangam and tabla to the right
+(-1 left only, 0 centre, 1 right only; the weaker side is turned down, nothing boosted). It takes effect at once,
+is kept in `build/run/balance.txt` for the next start, and `balance.py` alone shows it. Set
+`XENTOOL_SC_TUNING_PORT=57151` first, as for `play_status.py`, or the piano is not reached.
+
 ## When something is silent
 
 - The piano needs xentool's MIDI: `journalctl --user -b -u xentool-openxen-supercollider | grep "MIDI from"`
