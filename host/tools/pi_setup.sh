@@ -101,8 +101,10 @@ UNIT
 unit_piano() { cat <<UNIT
 [Unit]
 Description=SuperCollider piano for the openxen boards (midi_piano_xentool.scd, own sound server next to the Exquis synth)
-After=xentool-openxen.service sound.target
-Wants=xentool-openxen.service
+# after the boot-time JACK restart of xentool-wooting-jack-connect (if installed): a JACK restart
+# kills every sound server already running (2026-12-04: the piano stayed silent after a boot)
+After=xentool-openxen.service xentool-wooting-jack-connect.service sound.target
+Wants=xentool-openxen.service xentool-wooting-jack-connect.service
 
 [Service]
 Type=simple
@@ -129,6 +131,8 @@ unit_studio() { cat <<UNIT
 Description=piano studio web UI for the openxen boards (http://localhost:9101/), pushes the saved settings to the synth
 After=xentool-openxen-supercollider.service
 Wants=xentool-openxen-supercollider.service
+# restarted with the piano: it sends the saved settings only in its first seconds
+PartOf=xentool-openxen-supercollider.service
 
 [Service]
 Type=simple

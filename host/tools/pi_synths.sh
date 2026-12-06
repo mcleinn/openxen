@@ -41,8 +41,8 @@ for n in "${NAMES[@]}"; do
     cat > "$UNITS/openxen-$n.service" <<UNIT
 [Unit]
 Description=openxen $n (host/synth/$n.scd, own SuperCollider server; the tutor's drone and drum strokes)
-After=xentool-openxen-supercollider.service xentool-supercollider.service sound.target
-Wants=xentool-openxen-supercollider.service
+After=xentool-openxen-supercollider.service xentool-supercollider.service xentool-wooting-jack-connect.service sound.target
+Wants=xentool-openxen-supercollider.service xentool-wooting-jack-connect.service
 
 [Service]
 Type=simple

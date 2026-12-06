@@ -106,8 +106,14 @@ OSCdef(\openxenMute, { |msg, time, addr|
     };
     addr.sendMsg('/openxen/mute.reply', ~openxenMeterSynth.notNil.asInteger);
 }, '/openxen/mute');
+// Server watchdog (Linux, where systemd runs this file): when the patch's sound server dies and
+// stays gone for 15 s, sclang quits with exit code 1, so that the service's Restart=on-failure
+// starts the whole patch again. Without it, a JACK restart (it kills every sound server) left the
+// piano receiving every key but silent until restarted by hand (2026-12-04). On Windows the patch
+// runs in a window of play.ps1, which stays as it was.
+~openxenWatchdog = thisProcess.platform.name == \linux;
 fork {
-    var meterServer, meterPid;
+    var meterServer, meterPid, lostSince;
     SynthDef(\openxenMeter, { |rate = 20, mute = 0|
         var in = In.ar(0, 2);
         var sig = Mix(in) * 0.5;
@@ -132,6 +138,17 @@ fork {
                 ~openxenMeterSynth = Synth(\openxenMeter, target: Group.after(srv.defaultGroup));
                 meterServer = srv; meterPid = srv.pid;
                 "% output meter on".format(name).postln;
+            };
+        };
+        if(~openxenWatchdog and: { meterServer.notNil }) {
+            if(srv.isNil) {
+                lostSince = lostSince ? Main.elapsedTime;
+                if(Main.elapsedTime - lostSince >= 15) {
+                    "% sound server gone for 15 s, quitting so that it is started again".format(name).postln;
+                    1.exit;
+                };
+            } {
+                lostSince = nil;
             };
         };
         1.wait;
