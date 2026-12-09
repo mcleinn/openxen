@@ -135,6 +135,7 @@ class Tuning:
         self._steps["M2"] = 2 * self._steps["P5"] - edo
         self._spell_cache: dict = {}
         self._interval_cache: dict = {}
+        self._spelled_cache: dict = {}
         self._symbol_table: tuple | None = None
 
     # --- sizes ---
@@ -276,10 +277,16 @@ class Tuning:
         a, b = self._note(low)[0], self._note(high)[0]
         if b.pitch_index < a.pitch_index:
             return "-" + self.interval_between(high, low)
-        try:
-            return self._notation.interval(a, b).short_repr
-        except Exception:
-            return self.interval(b.pitch_index - a.pitch_index)
+        # xenharmlib solves a small integer programme for each interval name (about 1.5 ms on
+        # the Pi, and a chord progression asks thousands of times). The name depends only on the
+        # two spellings and their distance, not on the octave.
+        key = (a.pc_symbol, b.pc_symbol, b.pitch_index - a.pitch_index)
+        if key not in self._spelled_cache:
+            try:
+                self._spelled_cache[key] = self._notation.interval(a, b).short_repr
+            except Exception:
+                self._spelled_cache[key] = self.interval(b.pitch_index - a.pitch_index)
+        return self._spelled_cache[key]
 
     def interval(self, steps: int) -> str:
         """Short name of an interval, e.g. `M3`, `vm7`; the plainest of the possible ones."""

@@ -181,6 +181,19 @@ def test_interval_names(t12, t31, t53):
     assert t31.interval_between("E4", "C4") == "-M3"
 
 
+def test_interval_names_are_worked_out_once_for_all_octaves(t31, monkeypatch):
+    # xenharmlib's naming is slow (an integer programme each time): a chord progression
+    # tries every chord in every octave, so the same spelling in another octave is not asked again
+    low = t31.chord(t31.parse("Db2")[0], "dominant7", 0, "Db2")
+    asked = []
+    real = t31._notation.interval
+    monkeypatch.setattr(t31._notation, "interval", lambda a, b: asked.append((a, b)) or real(a, b))
+    high = t31.chord(t31.parse("Db5")[0], "dominant7", 0, "Db5")
+    assert asked == []
+    assert high.intervals == low.intervals and high.purity == low.purity
+    assert t31.interval_between("B3", "C4") == t31.interval_between("B5", "C6") == "m2"
+
+
 def test_scales_and_their_chords(t12, t31, t53):
     for t in (t12, t31, t53):
         c = t.parse("C4")[0]
