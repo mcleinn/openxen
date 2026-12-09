@@ -325,6 +325,11 @@ def test_the_drone_has_its_own_instrument_where_one_is_set_up():
         assert hz == pytest.approx([c4 * 2 ** (18 / 31) / 2, c4, c4, c4 / 2])
         # nothing goes through the keyboard's own sound, so no key the player presses can cut a string
         assert fake.sounded == [] and tutor.drone("status")["drone"] == "sounding"
+        # switching the tuning while it sounds: it has no keys to give up (2026-12-09 this raised
+        # AttributeError after the switch had happened)
+        assert tutor.tuning("19")["switched_to"].startswith("19")
+        assert tutor.drone("status")["drone"] == "sounding"
+        tutor.tuning("31")
         # notes the keyboard has no key for are fine: the drone does not need keys
         low = tutor.drone("start", notes=["C4", "G4"], octave=-4)
         assert low["strings"] == ["C0 (0)", "G0 (18)"] and tanpura.sent[-1][0] == "/tanpura/start"

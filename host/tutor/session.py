@@ -210,8 +210,8 @@ class Tutor:
         self._layouts = None            # the connected modules may have changed
         if self._playing:               # so do the keys of a piece being played
             self._playing[1].set()
-        if self._drone:                 # its keys belong to the keyboard that is gone
-            self._drone[1].set()
+        if self._drone and self._drone[1] is not None:   # a drone on keys: they belong to the keyboard
+            self._drone[1].set()                         # that is gone (the tanpura's needs none)
 
     @property
     def keyboard(self) -> Keyboard:
