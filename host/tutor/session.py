@@ -68,6 +68,8 @@ ROLE_WORDS = {
     "finger1..finger5": "thumb white, index yellow, middle green, ring cyan, little finger magenta",
 }
 DIM_BASE = 0.2          # layout colours are dimmed to this while tutor lights are on
+DEMO_VELOCITY = 100     # a demo's notes: they have no key pressure, so velocity alone carries them (80 was too quiet, 2026-12-09)
+DEMO_DRONE_GAIN = 0.32  # the tanpura drone during a demo: -10 dB, so the demo is heard over it
 FINGER_NOTE = "1 thumb, 2 index, 3 middle, 4 ring, 5 little finger; 'fingers' lists them lowest note first. Computed for an average hand as a starting point: offer the alternatives and let the player choose."
 FINGER_LIGHTS = {1: "white", 2: "yellow", 3: "green", 4: "cyan", 5: "magenta"}    # as in ROLES finger1..finger5
 SAY_CHORD = ("When you introduce a chord, say which note is the root and where it lies in the shape, and name each finger with "
@@ -131,7 +133,11 @@ class Lights:
 
     def show(self, wanted: dict[Key, Rgb]) -> None:
         """Make exactly these keys lit."""
-        new = {k.id: ((k.board, k.key), rgb) for k, rgb in wanted.items()}
+        self.restore({k.id: ((k.board, k.key), rgb) for k, rgb in wanted.items()})
+
+    def restore(self, new: dict[str, tuple[tuple[int, int], Rgb]]) -> None:
+        """Make exactly these keys lit, given as `lit` was (to bring back lights after a demo)."""
+        new = dict(new)
         gone = [addr for kid, (addr, _) in self.lit.items() if kid not in new]
         changed = {addr: rgb for kid, (addr, rgb) in new.items() if self.lit.get(kid) != (addr, rgb)}
         if not new and self.lit:
@@ -3117,6 +3123,8 @@ class Tutor:
         self._begin()
         kb = self.keyboard
         played = 0
+        lights_before = dict(self.lights.lit)       # shown again when the demo ends
+        ducked = self._duck_drone(True)
         dim = {kb.key(k): ROLES["next"] for step in resolved for k in step.keys} if outline else {}
         strokes: list[tuple[float, list[Key], int]] = []        # of trills that are sounding: when, keys, length in ms
         rates: list[float] = []
@@ -3128,7 +3136,7 @@ class Tutor:
                 now = time.monotonic()
                 while strokes and strokes[0][0] <= now + 0.001:
                     _, struck, ms = strokes.pop(0)
-                    self.client.notes(on=[((k.board, k.key), 80, ms) for k in struck])
+                    self.client.notes(on=[((k.board, k.key), DEMO_VELOCITY, ms) for k in struck])
                 if now >= end:
                     break
                 self._cancel.wait(max(0.0, (min(end, strokes[0][0]) if strokes else end) - time.monotonic()))
@@ -3154,7 +3162,7 @@ class Tutor:
                         strokes.sort(key=lambda stroke: stroke[0])
                         keys = [by_pitch[p] for p in step.pitches]         # what is struck with its start
                     if keys:
-                        self.client.notes(on=[((k.board, k.key), 80, int(step_s * 900)) for k in keys])
+                        self.client.notes(on=[((k.board, k.key), DEMO_VELOCITY, int(step_s * 900)) for k in keys])
                     played = max(played, i + 1)
                     if progress:
                         progress(turn * len(resolved) + i + 1, len(resolved) * repeat, step.label)
@@ -3167,7 +3175,9 @@ class Tutor:
                 if strokes:             # a trill that lasts beyond the last step
                     wait(strokes[-1][0] - time.monotonic() + 0.01)
         finally:
-            self.lights.clear()
+            if ducked:
+                self._duck_drone(False)
+            self.lights.restore(lights_before)
             self._activity.release()
         out = {"played": told[:played], "stopped_early": played < len(resolved) or self._cancel.is_set(),
                "lights": "each key in its finger's colour (finger_light)" if fingers else "the root of a chord orange, its other notes white"}
@@ -3580,6 +3590,17 @@ class Tutor:
             out["sources_disagree"] = rule["sources_disagree"]
         out["sound_it"] = "drone action start with raga and root holds these notes, struck in this order round and round, until drone action stop"
         return out
+
+    def _duck_drone(self, down: bool) -> bool:
+        """Turn a drone on the tanpura down (or back up): a demo must be heard over it.
+        True if there was one to turn down."""
+        if not (self._drone and self._drone[0] is None and self.tanpura is not None):
+            return False
+        try:
+            self.tanpura.send("/openxen/gain", DEMO_DRONE_GAIN if down else 1.0)
+        except OSError:
+            return False
+        return True
 
     def _drone_end(self) -> bool:
         drone, self._drone = self._drone, None

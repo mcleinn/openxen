@@ -358,7 +358,8 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         goes: each key lights for as long as its note lasts. A low tempo_bpm slows it down
         for practice; `repeat` plays the figure several times in a row; `outline` keeps
         the keys of the whole figure dimly lit while the sounding one is bright. Takes len(steps) * beats_per_step beats; at most
-        60 seconds per call. `fingers` colours the keys by finger."""
+        60 seconds per call. `fingers` colours the keys by finger. Afterwards your lights
+        from before the demo are back; a drone is turned down while it plays."""
         return await blocking(ctx, tutor.demo, steps=steps, tempo_bpm=tempo_bpm, beats_per_step=beats_per_step, hand=hand, fingers=fingers,
                               repeat=repeat, outline=outline, trill_rate=trill_rate)
 

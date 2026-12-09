@@ -105,6 +105,16 @@ OSCdef(\openxenBalance, { |msg, time, addr|
     "% balance %".format(name, ~openxenBalance.round(0.01)).postln;
     addr.sendMsg('/openxen/balance.reply', ~openxenBalance);
 }, '/openxen/balance');
+// Output gain: /openxen/gain <0..1> on any port of this sclang, smoothed over 0.3 s, answered
+// with /openxen/gain.reply <gain>. The tutor turns its drone down with it while a demo plays,
+// so the demo is heard (2026-12-09: the drone covered it); back to 1 afterwards. Not kept: a
+// restarted program starts at 1. The meter measures before it.
+~openxenGain = 1;
+OSCdef(\openxenGain, { |msg, time, addr|
+    ~openxenGain = (msg[1] ? 1).asFloat.clip(0, 1);
+    ~openxenMeterSynth !? { |m| m.set(\gain, ~openxenGain) };
+    addr.sendMsg('/openxen/gain.reply', ~openxenGain);
+}, '/openxen/gain');
 ~openxenMuteGen = 0;
 OSCdef(\openxenMute, { |msg, time, addr|
     var secs = (msg[1] ? 0).asFloat.clip(0, 120), gen;
@@ -127,7 +137,7 @@ OSCdef(\openxenMute, { |msg, time, addr|
 ~openxenWatchdog = thisProcess.platform.name == \linux;
 fork {
     var meterServer, meterPid, lostSince;
-    SynthDef(\openxenMeter, { |rate = 20, mute = 0, balance = 0|
+    SynthDef(\openxenMeter, { |rate = 20, mute = 0, balance = 0, gain = 1|
         var in = In.ar(0, 2);
         var sig = Mix(in) * 0.5;
         var trig = Impulse.kr(rate);
@@ -141,7 +151,7 @@ fork {
         SendReply.kr(trig, '/openxen/level', [level, rms, centroid]);
         // measured above; balanced and silenced here
         balance = balance.lag(0.05);
-        ReplaceOut.ar(0, in * (1 - mute.lag(0.02)) * [(1 - balance).min(1), (1 + balance).min(1)]);
+        ReplaceOut.ar(0, in * (1 - mute.lag(0.02)) * gain.lag(0.3) * [(1 - balance).min(1), (1 + balance).min(1)]);
     }).add;
     loop {
         var srv = Server.all.detect { |x| x.serverRunning };
@@ -150,7 +160,7 @@ fork {
             if(srv.serverRunning) {
                 SynthDescLib.global[\openxenMeter].def.send(srv);
                 srv.sync;
-                ~openxenMeterSynth = Synth(\openxenMeter, [\balance, ~openxenBalance], target: Group.after(srv.defaultGroup));
+                ~openxenMeterSynth = Synth(\openxenMeter, [\balance, ~openxenBalance, \gain, ~openxenGain], target: Group.after(srv.defaultGroup));
                 meterServer = srv; meterPid = srv.pid;
                 "% output meter on".format(name).postln;
             };

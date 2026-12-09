@@ -13,7 +13,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 from tutor.board import BoardError  # noqa: E402
 from tutor.sample import sample_setup  # noqa: E402
-from tutor.session import DIM_BASE, ROLES, Tutor, TutorError  # noqa: E402
+from tutor.osc import Sender  # noqa: E402
+from tutor.session import DEMO_DRONE_GAIN, DEMO_VELOCITY, DIM_BASE, ROLES, Tutor, TutorError  # noqa: E402
 from tutor.theory import TheoryError  # noqa: E402
 from tutor.xt import FakeXentool, Xentool, XentoolError  # noqa: E402
 
@@ -321,12 +322,36 @@ def test_demo_lights_and_sounds_each_step(tutor, fake):
     sounded = [addr for addr, _, _ in fake.sounded]
     assert sounded[:3] == [address(tutor, k["key"]) for k in out["played"][0]["keys"]]
     assert len(sounded) == 7 and all(ms and ms > 0 for _, _, ms in fake.sounded)
-    assert fake.overlay_state == {}                 # lights off afterwards
+    assert fake.overlay_state == {}                 # no lights before, none afterwards
     assert {a for a, _ in fake.seen} == set(sounded)    # everything sounded was lit
+    assert {v for _, v, _ in fake.sounded} == {DEMO_VELOCITY}
     with pytest.raises(TutorError, match="at most 60 s"):
         tutor.demo([{"note": "C4"}] * 40, tempo_bpm=30)
     with pytest.raises(TutorError, match="step 1 needs one of"):
         tutor.demo([{"play": "something"}])
+
+
+def test_demo_brings_back_the_lights_and_turns_the_drone_down_meanwhile(fake):
+    """2026-12-09: lights set before a demo were gone after it, and the drone covered the demo."""
+    tanpura = Sender("127.0.0.1", 9)
+    tutor = Tutor(fake, tanpura=tanpura)
+    try:
+        tutor.set_lights([{"note": "F4", "role": "root"}, {"note": "A4", "color": "FFD700"}])
+        before = dict(fake.overlay_state)
+        assert before
+        tutor.drone("start", notes=["C2", "G2"], pace_s=1.0, loudness=80)
+        tutor.demo([{"note": "C5"}], tempo_bpm=240, beats_per_step=0.4)
+        assert fake.overlay_state == before
+        gains = [m for m in tanpura.sent if m[0] == "/openxen/gain"]
+        assert gains == [("/openxen/gain", DEMO_DRONE_GAIN), ("/openxen/gain", 1.0)]
+        # without a drone nothing is sent to the tanpura
+        tutor.drone("stop")
+        count = len(tanpura.sent)
+        tutor.demo([{"note": "C5"}], tempo_bpm=240, beats_per_step=0.4)
+        assert len(tanpura.sent) == count and fake.overlay_state == before
+    finally:
+        tutor.stop()
+        tutor.pump.stop()
 
 
 def test_listen_reports_notes_and_chords(tutor, fake):
