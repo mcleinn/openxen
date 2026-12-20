@@ -44,7 +44,7 @@ DYNAMICS = set(expression.LEVELS) | {"sf", "sfz", "fz", "rf", "fp", "sfp"}
 ARTICULATIONS = ("accent", "marcato", "staccato", "staccatissimo", "tenuto")
 TEMPO_WORDS = ("ritardando", "rallentando", "ritenuto", "accelerando")
 EVENT_KEYS = {"note", "notes", "chord", "inversion", "rest", "beats", "at", "lasts", "tie", "color", "velocity", "label",
-              "dynamic", "hairpin", "articulation", "fermata", "tempo", "until", "pressure"}
+              "dynamic", "hairpin", "articulation", "fermata", "tempo", "until", "pressure", "bend", "vibrato", "brightness"}
 # Pressure on a sounding key after its stroke (aftertouch), as a shape over the note's length:
 # name -> (depth it reaches by default, 0..1; what the hand does)
 PRESSURE_SHAPES = {
@@ -111,6 +111,94 @@ def pressure_points(spec, beats: float, where: str = "pressure") -> list[tuple[f
     waves = max(0.5, rate * beats)
     n = max(8, int(waves * 8))
     return [(i / n, int(round(v * 0.5 * (1 - math.cos(2 * math.pi * waves * i / n))))) for i in range(n + 1)]
+
+
+def bend_points(spec, pitch: int, beats: float, tuning, where: str = "bend") -> list[tuple[float, float]] | None:
+    """How a note's pitch moves while it sounds, in steps of the tuning from the written note:
+    points (share of the note's length, steps). `spec`: a number (steps reached at the end, a
+    straight slide from the start), {"to": note, "from": beats after the stroke the slide
+    starts, "over": beats it takes}, or points [[beat after the stroke, steps], ...]."""
+    if spec is None:
+        return None
+    share = (lambda b: min(1.0, max(0.0, b / beats)) if beats > 0 else 1.0)
+    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+        if abs(spec) > tuning.edo:
+            raise ScoreError(f"{where}: at most an octave ({tuning.edo} steps) either way")
+        return [(0.0, 0.0), (1.0, float(spec))]
+    if isinstance(spec, dict):
+        if "to" not in spec:
+            raise ScoreError(f"{where}: {{\"to\": a note, \"from\": beats, \"over\": beats}}")
+        try:
+            target, has_octave = tuning.parse(str(spec["to"]))
+        except Exception as e:
+            raise ScoreError(f"{where}: '{spec['to']}' is not a note ({e})") from None
+        if not has_octave:
+            raise ScoreError(f"{where}: the note it slides to needs an octave")
+        steps = target - pitch
+        if abs(steps) > tuning.edo:
+            raise ScoreError(f"{where}: at most an octave either way")
+        start = _number(spec.get("from", 0), f"{where}: from")
+        over = _number(spec.get("over", max(0.0, beats - start)), f"{where}: over")
+        a, b = share(start), share(start + max(0.0, over))
+        return [(0.0, 0.0), (a, 0.0), (max(a, b), float(steps)), (1.0, float(steps))]
+    if isinstance(spec, list) and spec:
+        pts = []
+        for pt in spec:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise ScoreError(f"{where}: points are [beat after the stroke, steps]")
+            v = _number(pt[1], where)
+            if abs(v) > tuning.edo:
+                raise ScoreError(f"{where}: at most an octave either way")
+            pts.append((share(_number(pt[0], where)), v))
+        pts.sort()
+        if pts[0][0] > 0:
+            pts.insert(0, (0.0, 0.0))
+        if pts[-1][0] < 1:
+            pts.append((1.0, pts[-1][1]))
+        return pts
+    raise ScoreError(f"{where}: a number of steps, {{\"to\": note}}, or points [[beat, steps], ...]")
+
+
+def vibrato_of(spec, beats: float, where: str = "vibrato") -> tuple[float, float, float] | None:
+    """(cents up and down, waves per second, share of the note before it begins) or None."""
+    if spec is None or spec is False:
+        return None
+    if spec is True:
+        spec = {}
+    if not isinstance(spec, dict):
+        raise ScoreError(f"{where}: true, or {{\"cents\": 20, \"rate\": 5, \"after\": beats}}")
+    cents = _number(spec.get("cents", 15), f"{where}: cents")
+    rate = _number(spec.get("rate", 5), f"{where}: rate")
+    after = _number(spec.get("after", min(0.25, beats / 2)), f"{where}: after")
+    if not 0 < cents <= 100 or not 0 < rate <= 12:
+        raise ScoreError(f"{where}: cents 1-100 and rate (waves per second) up to 12")
+    return cents, rate, min(1.0, after / beats) if beats > 0 else 0.0
+
+
+def brightness_points(spec, beats: float, where: str = "brightness") -> list[tuple[float, float]] | None:
+    """How bright the note sounds over its length, 0..1: a number, a shape name (as for
+    pressure), or points [[beat after the stroke, 0..1], ...]."""
+    if spec is None:
+        return None
+    if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+        if not 0 <= spec <= 1:
+            raise ScoreError(f"{where}: 0 (dull) to 1 (bright)")
+        return [(0.0, float(spec)), (1.0, float(spec))]
+    if isinstance(spec, list):
+        if any(not isinstance(pt, (list, tuple)) or len(pt) != 2 or not 0 <= _number(pt[1], where) <= 1 for pt in spec):
+            raise ScoreError(f"{where}: points are [beat after the stroke, 0..1]")
+        return [(u, v / 127.0) for u, v in pressure_points([[pt[0], _number(pt[1], where) * 127] for pt in spec], beats, where)]
+    return [(u, v / 127.0) for u, v in pressure_points(spec, beats, where)]
+
+
+def value_at(points, u: float) -> float:
+    """A shape of floats at share `u` (straight lines between the points)."""
+    if u <= points[0][0]:
+        return points[0][1]
+    for (a, va), (b, vb) in zip(points, points[1:]):
+        if u <= b:
+            return va + (vb - va) * (u - a) / (b - a) if b > a else vb
+    return points[-1][1]
 
 
 def pressure_at(points: list[tuple[float, int]], u: float) -> int:
@@ -276,6 +364,11 @@ def compile_score(src: dict, tuning, rgb_of) -> dict:
                     length = max(length, cursor)
                     continue
                 pressure = pressure_points(ev["pressure"], lasts / beat_q, f"{where}: pressure") if ev.get("pressure") is not None else None
+                for word, check in (("bend", lambda: [bend_points(ev["bend"], p, lasts / beat_q, tuning, f"{where}: bend") for p in pitches]),
+                                    ("vibrato", lambda: vibrato_of(ev["vibrato"], lasts / beat_q, f"{where}: vibrato")),
+                                    ("brightness", lambda: brightness_points(ev["brightness"], lasts / beat_q, f"{where}: brightness"))):
+                    if ev.get(word) is not None:
+                        check()                     # checked now; worked out per note when it is planned
                 notes.append({"q": q0 + start, "dur": lasts, "pitches": pitches, "staff": staff, "ev": ev, "rgb": rgb,
                               "velocity": velocity, "pressure": pressure, "section": name, "pass": pass_no})
             length = max(length, cursor)
@@ -306,7 +399,8 @@ def compile_score(src: dict, tuning, rgb_of) -> dict:
         if n["pitches"]:
             bar["staves"][n["staff"]].append((beat, round(n["dur"], 4), n["pitches"]))
             bar["extra"][n["staff"]].append({"rgb": n["rgb"], "velocity": n["velocity"], "label": ev.get("label"), "section": n["section"],
-                                             "pressure": n["pressure"]})
+                                             "pressure": n["pressure"], "bend": ev.get("bend"), "vibrato": ev.get("vibrato"),
+                                             "brightness": ev.get("brightness"), "lasts_beats": n["dur"] / beat_q})
         if ev.get("dynamic"):
             bar["expression"].append({"type": "dynamic", "beat": beat, "hand": hand, "value": str(ev["dynamic"]).strip().lower()})
         if ev.get("hairpin"):
@@ -348,6 +442,14 @@ class Item:
     beat: float
     label: str | None = None
     pressure: list | None = None    # points (share of its length, value) of the pressure after its stroke
+    bend: list | None = None        # points (share of its length, steps) the pitch moves from the written note
+    vibrato: tuple | None = None    # (cents, waves per second, share before it starts)
+    brightness: list | None = None  # points (share of its length, 0..1)
+
+    @property
+    def shaped(self) -> bool:
+        """Something changes while it sounds (other than the stroke)."""
+        return bool(self.pressure or self.bend or self.vibrato or self.brightness)
 
 
 @dataclass
@@ -411,8 +513,14 @@ def plan(piece: dict, kb, from_bar: int, to_bar: int, part: str, here, shift: in
                     else:
                         shown = (sound,)
                     shape = own.get("pressure") or (pressure_points(pressure, float(dur) / beat_q) if pressure is not None else None)
+                    beats_long = own.get("lasts_beats") or float(dur) / beat_q
+                    # a slide "to" a note is measured from the note as written (before moving to fit the
+                    # keyboard), so a moved note slides by the same interval
+                    bend = bend_points(own["bend"], here(step), beats_long, t) if own.get("bend") is not None else None
                     items.append(Item(round(start, 4), max(0.03, length), pitch, staff, int(velocity), sound, shown,
-                                      own.get("rgb"), bar["n"], float(beat), own.get("label"), shape))
+                                      own.get("rgb"), bar["n"], float(beat), own.get("label"), shape, bend,
+                                      vibrato_of(own["vibrato"], beats_long) if own.get("vibrato") is not None else None,
+                                      brightness_points(own["brightness"], beats_long) if own.get("brightness") is not None else None))
         at += perform.seconds(bar, bar["length"], quarter)
     told: dict = {}
     if folded:
@@ -424,7 +532,9 @@ def plan(piece: dict, kb, from_bar: int, to_bar: int, part: str, here, shift: in
         told["expression"] = perform.assumed
     sections = [(name, a, b) for name, a, b in piece.get("form_sections") or [] if b >= from_bar and a <= to_bar]
     items.sort(key=lambda it: (it.t, it.pitch))
-    return Plan(items, at, rows, sections, told)
+    out = Plan(items, at, rows, sections, told)
+    out.edo = t.edo
+    return out
 
 
 # --- playing a plan on one master clock ---
@@ -483,10 +593,11 @@ class Run(threading.Thread):
     looping, until stopped. `show(keys -> rgb)` puts lights up, `notes(on, off)` sounds keys."""
 
     def __init__(self, plan: Plan, clock: Clock, outputs: dict[str, str], colour_of, show, notes, lead: float, repeat: int,
-                 on_end=None, press=None):
+                 on_end=None, press=None, voice=None):
         super().__init__(name="tutor-score", daemon=True)
         self.on_end = on_end            # called when it is over (stopped or at its end), from its thread
         self.press = press              # press([(address, value)]): pressure on sounding keys
+        self.voice = voice              # voice([(key, bend in semitones, bright 0..1 or -1)]): one sounding voice of the synth
         self.plan, self.clock, self.outputs = plan, clock, outputs
         self.colour_of, self.show, self.notes = colour_of, show, notes
         self.lead = lead                 # score seconds a note's keys show dimly before it starts
@@ -582,7 +693,8 @@ class Run(threading.Thread):
                         due_wall = self.clock.wall((pass_no + 1) * length)
                     else:
                         due_wall = self.clock.wall(pass_no * length + self._actions[idx][0])
-                    pressed = [(addr, i) for addr, i in sounding.items() if items[i].pressure] if self.press else []
+                    pressed = [(addr, i) for addr, i in sounding.items() if (items[i].pressure and self.press)
+                               or (self.voice and (items[i].bend or items[i].vibrato or items[i].brightness))]
                     if pressed and now >= next_press:
                         self._press(pressed, pass_no, now, sent)
                         next_press = now + PRESSURE_STEP_S
@@ -628,6 +740,7 @@ class Run(threading.Thread):
                                 off.append(addr)
                                 del sounding[addr]
                                 sent.pop(addr, None)
+                                sent.pop(("v",) + addr, None)
                             if lit.pop(i, None) is not None:
                                 changed = True
                     if off or on:
@@ -648,18 +761,37 @@ class Run(threading.Thread):
                     pass
 
     def _press(self, pressed: list, pass_no: int, now: float, sent: dict) -> None:
-        """Pressure on the sounding keys that have a shape, where the clock is in each note."""
+        """What changes while the notes sound, where the clock is in each note: the pressure on
+        the keys, and the bend, vibrato and brightness of their voices."""
         pos = self.clock.position(now) - pass_no * self.plan.length
-        out = []
+        out, voices = [], []
+        edo = getattr(self.plan, "edo", 12)
         for addr, i in pressed:
             it = self.plan.items[i]
-            value = pressure_at(it.pressure, max(0.0, min(1.0, (pos - it.t) / it.dur)) if it.dur > 0 else 1.0)
-            if sent.get(addr) != value:
-                sent[addr] = value
-                out.append((addr, value))
+            u = max(0.0, min(1.0, (pos - it.t) / it.dur)) if it.dur > 0 else 1.0
+            if it.pressure and self.press:
+                value = pressure_at(it.pressure, u)
+                if sent.get(addr) != value:
+                    sent[addr] = value
+                    out.append((addr, value))
+            if self.voice and (it.bend or it.vibrato or it.brightness):
+                semis = value_at(it.bend, u) * 12.0 / edo if it.bend else 0.0
+                if it.vibrato and u >= it.vibrato[2]:
+                    since = (u - it.vibrato[2]) * it.dur / self.clock.rate        # wall seconds the vibrato has gone on
+                    semis += it.vibrato[0] / 100.0 * math.sin(2 * math.pi * it.vibrato[1] * since)
+                bright = round(value_at(it.brightness, u), 3) if it.brightness else -1.0
+                now_v = (round(semis, 3), bright)
+                if sent.get(("v",) + addr) != now_v:
+                    sent[("v",) + addr] = now_v
+                    voices.append((it.sound_key, now_v[0], now_v[1]))
         if out:
             try:
                 self.press(out)
+            except Exception:
+                pass
+        if voices:
+            try:
+                self.voice(voices)
             except Exception:
                 pass
 

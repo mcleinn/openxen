@@ -447,7 +447,11 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         "beats" (its length in beats: 1, 0.5, "1/3" ...), optional "at" (where it starts in the
         section, in beats; for syncopation and voices that start late), "lasts" (sounds or shows
         shorter or longer than its beats), "tie" (joins the same notes before), "color",
-        "velocity" (1-127), "pressure" (how the key is pressed after the stroke, while it
+        "velocity" (1-127), "bend" (the pitch moves while it sounds, in steps of the tuning: a
+        number reached at its end, {"to": "D4", "from": beats after the stroke, "over": beats},
+        or points [[beat, steps], ...]), "vibrato" (true or {"cents", "rate": per second,
+        "after": beats}), "brightness" (0..1, a shape name as for pressure, or points [[beat,
+        0..1], ...]), "pressure" (how the key is pressed after the stroke, while it
         sounds: "light", "full", "hold", "swell", "fade", "wave", or {"shape", "depth": 0..1,
         "rate": waves per beat}, or points [[beat after the stroke, 0..127], ...]; `pressure`
         on the call gives every note without its own one), and marks: "dynamic" (ppp..fff, sf), "hairpin" ("crescendo" or
@@ -790,6 +794,7 @@ def main(argv: list[str] | None = None) -> int:
           f"{'calls recorded in ' + str(log.path) if log else 'calls not recorded'}", file=sys.stderr)
     meter_host, _, meter_port = args.piano_meter.rpartition(":")
     meter = OutputMeter(meter_host or "127.0.0.1", int(meter_port))
+    tutor.piano = Sender(meter_host or "127.0.0.1", int(meter_port))     # the same patch: bend and brightness of one voice
     recording = Recording(tutor, log.path.parent if log else LOG_DIR)
     uvicorn.run(build_app(tutor, args.host, token, log, Studio(args.studio), meter, recording), host=args.host, port=args.port, log_level="warning")
     return 0

@@ -44,6 +44,7 @@ class Key:
     pitch: int
     color: str
     name: str       # note name in the current tuning, e.g. "vE4"
+    midi: tuple[int, int] | None = None     # internal: MIDI channel (0-15) and note it sounds on, if xentool says
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,8 @@ class Keyboard:
         self._by_pitch: dict[int, list[Key]] = {}
         for k in setup["keys"]:
             kid = f"k{k['board'] + 1}{k['key']:0{3 if wide else 2}d}"
-            key = Key(kid, k["board"], k["key"], k["x"], k["y"], k["pitch"], k.get("color", "000000"), self.tuning.name(k["pitch"]))
+            key = Key(kid, k["board"], k["key"], k["x"], k["y"], k["pitch"], k.get("color", "000000"), self.tuning.name(k["pitch"]),
+                      tuple(k["midi"]) if k.get("midi") else None)
             self.keys[kid] = key
             self._by_address[(key.board, key.key)] = key
             self._by_position[(key.x, key.y)] = key

@@ -228,6 +228,7 @@ class Tutor:
         self.scores = score_mod.Store(Path(self.player.path).parent / "scores" if getattr(self.player, "path", None) else None)
         self._drone_clock: tuple[float, float, int] | None = None      # when the drone started, seconds per string, strings
         self._last_score = None         # the score that played last (play_score check compares the player with it)
+        self.piano = None               # OSC sender to the piano patch (its /piano/voice): bend and brightness of one voice
         self._lights_after: dict[str, tuple[tuple[int, int], Rgb]] = {}
         self.hand_model = self.player.hand()    # an average hand until the player's is measured
         self._click_by_midi = True              # until xentool turns out not to know /api/midi
@@ -3492,6 +3493,11 @@ class Tutor:
         def press(values):
             self.client.replay({"pressure": [{"board": b, "key": k, "value": v} for (b, k), v in values]})
 
+        def voice(changes):
+            for key, semis, bright in changes:
+                if self.piano is not None and key.midi:
+                    self.piano.send("/piano/voice", int(key.midi[0]), int(key.midi[1]), float(semis), float(bright))
+
         def ended(r):
             if self._lights_owner == "score" and shows:
                 self._give_back_lights()
@@ -3504,7 +3510,7 @@ class Tutor:
             self.lights.hold(True)
         lead = max(0.0, float(lead_beats or 0)) * 60.0 / base_bpm * beat_q
         clock = score_mod.Clock(rate, start)
-        run = score_mod.Run(planned, clock, outputs, colour_of, show, notes, lead, repeat, on_end=ended, press=press)
+        run = score_mod.Run(planned, clock, outputs, colour_of, show, notes, lead, repeat, on_end=ended, press=press, voice=voice)
         info["piece"] = piece
         run.info = info
         self._last_score = run
@@ -3527,6 +3533,16 @@ class Tutor:
         if shaped:
             told["pressure"] = (f"{shaped} notes with a pressure shape after the stroke (aftertouch): what it does to the sound "
                                 "depends on the piano's settings (studio: pressAmp for loudness, the swell for brightness)")
+        voiced = [it for it in planned.items if (it.bend or it.vibrato or it.brightness) and outputs.get(it.staff) in ("sound", "both")]
+        if voiced:
+            kinds = [w for w, has in (("slides", any(it.bend for it in voiced)), ("vibrato", any(it.vibrato for it in voiced)),
+                                      ("brightness", any(it.brightness for it in voiced))) if has]
+            if self.piano is None or not all(it.sound_key.midi for it in voiced):
+                told["not_heard"] = (f"{' and '.join(kinds)} of {len(voiced)} notes cannot be heard here: "
+                                     + ("the tutor has no address of the piano patch (--piano-meter)" if self.piano is None
+                                        else "xentool does not say which MIDI channel each key sounds on (update xentool)"))
+            else:
+                told["expression_per_note"] = f"{' and '.join(kinds)} on {len(voiced)} notes, each on its own voice of the piano"
         if written:
             told["approximated"] = f"written for {piece['tuning']} notes per octave, played on the nearest notes of {t.edo}"
         if piece.get("checked"):

@@ -647,6 +647,12 @@ with set_lights and listen in a loop to follow a rhythm.
 - **Pressure**: an event's "pressure" ("light", "full", "hold", "swell", "fade", "wave") is how
   the key is pressed after the stroke while it sounds; use it to demonstrate a swell or a
   pulse on held notes (with sound), and say that it is the pressure, not the stroke.
+- **Slides, vibrato, brightness** of one note while it sounds (with sound): "bend" (a number
+  of steps, or {"to": "D4", "from": 0.5, "over": 1} to slide to a note), "vibrato" (true, or
+  {"cents": 20, "rate": 5}), "brightness" (0..1 or a shape such as "swell"). Each acts on that
+  note's own voice only. Use them to let the player hear a glide between two notes of the
+  tuning, a blue note bent up to its target, or a note opening up; if the result says
+  `not_heard`, say that this machine cannot play it.
 - **Keep it**: action "save" with a name keeps a score between sessions; "list" shows them;
   play it with id "mine/<name>", and let the player play it IN TIME with `play_along` on the
   same id to hear how they did.

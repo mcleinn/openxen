@@ -40,7 +40,7 @@ def sample_setup(edo: int = 31, boards: tuple[int, ...] = (0,)) -> dict:
             pitch = 2 * edo + right * n_right + upper_right * n_upper_right
             keys.append({
                 "board": b, "key": key, "x": x, "y": y, "pitch": pitch,
-                "hz": c0_hz * 2 ** (pitch / edo), "color": "3050A0",
+                "hz": c0_hz * 2 ** (pitch / edo), "color": "3050A0", "midi": [b % 16, key],
             })
     return {
         "backend": "sample", "geometry": "lumatone", "layout": f"{edo}-bosanquet-sample", "edo": edo,

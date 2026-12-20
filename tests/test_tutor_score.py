@@ -366,3 +366,50 @@ def test_check_compares_the_player_with_the_running_score(setup):
     assert late["notes"]["right"] == 11 and late["sits"].startswith("late by about") and late["by_bar"]["2"].startswith("late")
     assert "click" not in str(late) and late["tempo_played"] == "kept the score's tempo"
     assert late["dynamics"]["summary"].startswith("0 of 2")
+
+
+# --- a slide, a vibrato, the brightness of one note ---
+
+def test_bend_vibrato_and_brightness_shapes():
+    c4 = T31.parse("C4")[0]
+    assert S.bend_points(2, c4, 2, T31) == [(0.0, 0.0), (1.0, 2.0)]
+    assert S.bend_points({"to": "D4", "from": 1, "over": 0.5}, c4, 2, T31) == [(0.0, 0.0), (0.5, 0.0), (0.75, 5.0), (1.0, 5.0)]
+    assert S.bend_points([[1, -3]], c4, 2, T31) == [(0.0, 0.0), (0.5, -3.0), (1.0, -3.0)]
+    assert S.vibrato_of(True, 2) == (15.0, 5.0, 0.125) and S.vibrato_of({"cents": 30, "rate": 6, "after": 1}, 2) == (30.0, 6.0, 0.5)
+    assert S.brightness_points(0.8, 1) == [(0.0, 0.8), (1.0, 0.8)]
+    assert S.brightness_points("swell", 1)[-1][1] == pytest.approx(114 / 127)
+    assert S.value_at([(0.0, 0.0), (1.0, 4.0)], 0.25) == 1.0
+    for bad, fn, words in [({"to": "C6"}, lambda x: S.bend_points(x, c4, 1, T31), "an octave"),
+                           ({"from": 1}, lambda x: S.bend_points(x, c4, 1, T31), "to"),
+                           ({"cents": 500}, lambda x: S.vibrato_of(x, 1), "cents"),
+                           (2, lambda x: S.brightness_points(x, 1), "0 \\(dull\\)")]:
+        with pytest.raises(S.ScoreError, match=words):
+            fn(bad)
+    with pytest.raises(S.ScoreError, match="event 1: bend"):
+        S.compile_score({"rh": [{"note": "C4", "bend": {"to": "C7"}}]}, T31, rgb_of)
+
+
+def test_one_voice_slides_and_brightens_on_its_own(setup):
+    t, fake, log = setup
+    t.piano = Sender("127.0.0.1", 9)
+    out = t.play_score(score={"tempo_bpm": 120, "rh": [
+        {"note": "C4", "beats": 2, "bend": {"to": "D4", "from": 0.5, "over": 1}},
+        {"note": "E4", "beats": 2, "vibrato": {"cents": 20, "rate": 6, "after": 0}, "brightness": "swell"},
+        {"note": "G4", "beats": 1}]}, output="sound")
+    assert out["expression_per_note"] == "slides and vibrato and brightness on 2 notes, each on its own voice of the piano"
+    wait_end(t)
+    kb = t.keyboard
+    c4, e4, g4 = (kb.keys_for_pitch(kb.tuning.parse(n)[0], near=kb.centre())[0] for n in ("C4", "E4", "G4"))
+    msgs = [m for m in t.piano.sent if m[0] == "/piano/voice"]
+    slide = [m[3] for m in msgs if tuple(m[1:3]) == c4.midi]
+    assert slide[0] == 0.0 and slide == sorted(slide) and slide[-1] == pytest.approx(5 * 12 / 31, abs=0.01)   # up to D4: five steps
+    assert all(m[4] == -1.0 for m in msgs if tuple(m[1:3]) == c4.midi)                                       # its brightness is left alone
+    vib = [m[3] for m in msgs if tuple(m[1:3]) == e4.midi]
+    assert max(vib) == pytest.approx(0.2, abs=0.03) and min(vib) == pytest.approx(-0.2, abs=0.03)             # 20 cents up and down
+    bright = [m[4] for m in msgs if tuple(m[1:3]) == e4.midi]
+    assert bright[0] < 0.1 and bright[-1] > 0.8 and bright == sorted(bright)
+    assert not any(tuple(m[1:3]) == g4.midi for m in msgs)                                                    # a plain note: nothing sent
+    # without the piano's address it says so instead of failing in silence
+    t.piano = None
+    out = t.play_score(score={"tempo_bpm": 240, "rh": [{"note": "C4", "beats": 1, "vibrato": True}]}, output="sound")
+    assert "cannot be heard here" in out["not_heard"]
