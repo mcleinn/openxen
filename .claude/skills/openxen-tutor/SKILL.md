@@ -842,6 +842,22 @@ magenta. While a key is held in an exercise it turns green if right, red if wron
 lights sit on top of the keyboard's own colours, which dim while yours are on; `stop` or
 `set_lights` with `clear: "all"` gives the keyboard back.
 
+- **Say only what the result says is lit.** Every tool that lights keys names them by colour
+  (`lit`, or `lights` in a demo, exercise or improvisation: `colours` it showed, `lit_now`
+  after it). Never describe colours from what you asked for; `set_lights` without arguments
+  tells you what is lit now.
+- **Your own colours for notes**: `set_lights` `colors` {"C": "orange", "vE": "yellow",
+  "G": "blue", "vB": "magenta"} (a note name = every octave, "vE4" = only that note, "root",
+  "other"). Demo, run_exercise and improvise keep to them until you change them ("none"
+  removes one, "reset" all); `colors` on one call is for that call only. Without them the
+  root is orange and the rest white. Colours may be names or RRGGBB.
+- **Which keys**: a note can lie on two keys. `keys` "same_note" (default) lights every key
+  that sounds it, "exact" one of them, "all_octaves" that note name in every octave: choose
+  by the teaching aim (where to play it, or every place it can be played).
+- A demo, exercise or improvisation lights the keys itself while it runs; your lights come
+  back when it ends. `set_lights` meanwhile changes those that come back (its result says so).
+- `stop` leaves a drone sounding; `drone` action `stop` ends it.
+
 ## When a tool reports a problem
 
 - **xentool is not reachable** or **no keyboard module is connected**: ask the player to

@@ -335,17 +335,29 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         return guard(tutor.fingering_book, action, fingers, hand, keys, root, quality, inversion, notes, trill)
 
     @server.tool()
-    def set_lights(lights: list[dict] | None = None, clear: list[str] | str | None = None) -> str:
-        """Light keys or switch lights off. `lights`: [{"key": id} or {"note": "E4"}, plus
-        "role" (target, next, root, lh, rh, finger1..finger5, correct, wrong) or "color"
-        (RRGGBB)]. `clear`: "all" or a list of key ids; cleared keys show their normal
-        colour again. Lights stay until cleared or until an exercise or demo starts."""
-        return guard(tutor.set_lights, lights, clear)
+    def set_lights(lights: list[dict] | None = None, clear: list[str] | str | None = None, colors: dict | str | None = None,
+                   keys: str = "same_note") -> str:
+        """Light keys, switch lights off, give notes colours of their own; without arguments:
+        what is lit now. `lights`: [{"key": id} or {"note": "E4"}, plus "role" (target, next,
+        root, lh, rh, finger1..finger5, correct, wrong) or "color" (a name: white, dim white,
+        orange, yellow, green, blue, cyan, magenta, red, purple, pink; or RRGGBB)]. `keys`
+        (also per light): "same_note" every key that sounds the note (some notes lie on two
+        keys), "exact" one key (the nearest to the light before), "all_octaves" that note name
+        in every octave (no octave needed). `clear`: "all" or key ids. The change is made in one
+        step. `colors` sets colour rules that every tool lighting notes keeps to (demo,
+        run_exercise, improvise) until changed: {"C": "orange", "vE": "yellow"}
+        (that note name in every octave), {"vE4": "yellow"} (only that note), "root" (root of
+        a chord), "other" (every other note); a value "none" removes one rule, "reset" all.
+        A light without role or color takes its rule's colour. The result names what is lit
+        by colour ("lit": {"orange": ["C4"], "yellow": ["vE4 (2 keys)"]}): say only what it
+        says. While a demo, exercise or improvisation runs it lights the keys itself; your
+        lights are kept and come back when it ends."""
+        return guard(tutor.set_lights, lights, clear, colors, keys)
 
     @server.tool()
     async def demo(ctx: Context, steps: list[dict], tempo_bpm: float = 60, beats_per_step: float = 2,
                    hand: str = "right", fingers: bool = False, repeat: int = 1, outline: bool = False,
-                   trill_rate: float | None = None) -> str:
+                   trill_rate: float | None = None, colors: dict | None = None) -> str:
         """Play and light steps for the player to watch and hear (listen first, then
         repeat). A step is {"chord": "C major"} (optional "inversion"), {"notes": ["C4","E4"]},
         {"note": "E4"}, {"keys": [ids]} or {"trill": ["A4", "B4"]} (a trill or tremolo: the
@@ -358,10 +370,13 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         goes: each key lights for as long as its note lasts. A low tempo_bpm slows it down
         for practice; `repeat` plays the figure several times in a row; `outline` keeps
         the keys of the whole figure dimly lit while the sounding one is bright. Takes len(steps) * beats_per_step beats; at most
-        60 seconds per call. `fingers` colours the keys by finger. Afterwards your lights
-        from before the demo are back; a drone is turned down while it plays."""
+        60 seconds per call. `fingers` colours the keys by finger; otherwise the root is
+        orange and the other notes white, unless colour rules (set_lights colors, or `colors`
+        here for this demo only) give them their own. The result's `lights` says which
+        colours were shown. Afterwards your lights from before the demo are back; a drone is
+        turned down while it plays."""
         return await blocking(ctx, tutor.demo, steps=steps, tempo_bpm=tempo_bpm, beats_per_step=beats_per_step, hand=hand, fingers=fingers,
-                              repeat=repeat, outline=outline, trill_rate=trill_rate)
+                              repeat=repeat, outline=outline, trill_rate=trill_rate, colors=colors)
 
     @server.tool()
     async def rhythm(ctx: Context, action: str = "patterns", pattern: str | None = None, tempo_bpm: float = 90, cycles: int = 2,
@@ -453,8 +468,8 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         fourth or another note instead of the fifth where the raga has no Pa), struck one
         after the other every `pace_s` seconds, round and round. Or `notes`: your own, in
         the order they are struck. It returns at once and keeps sounding under demos,
-        exercises and the player's own playing until action "stop" (the stop tool ends it
-        too). `octave` -1 moves it an octave down, out of the way of the hands; `loudness`
+        exercises and the player's own playing until action "stop" (the stop tool leaves it
+        sounding). `octave` -1 moves it an octave down, out of the way of the hands; `loudness`
         1 to 127. "status": what is sounding. It sounds on a tanpura of its own, apart
         from the keyboard's instrument (the result's `sound` says "keyboard" if none is
         set up and held keyboard notes are used instead); the result names the rule
@@ -465,7 +480,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
     async def improvise(ctx: Context, changes: list[dict] | None = None, rule: str = "free", allowed: list[str] | None = None,
                         tempo_bpm: float = 90, backing: str = "chords", count_in: int = 4, choruses: int = 1,
                         lights: bool = True, click: bool = True, sound: str = "click", id: str | None = None,
-                        section: str | int | None = None, voicing: str = "full") -> str:
+                        section: str | int | None = None, voicing: str = "full", colors: dict | None = None) -> str:
         """The player improvises while you keep time and listen. `changes`: chord steps with
         their length in beats (a section from library get, or [{"notes": [...], "beats": 4,
         "label": "C7"}]). Or, instead of `changes`, `id` of a jazz tune of the library with
@@ -482,10 +497,11 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         task and the tempo first. `lights` false to practise by ear; `click` false for
         no metronome on the beats (the count-in stays); `sound` "mridangam" plays the
         beats on the drum where one is set up. The result also says how the notes
-        sat on the beat (`timing`)."""
+        sat on the beat (`timing`). Colour rules (set_lights colors, or `colors` for this call)
+        recolour the chord's notes; `lights` in the result says what was shown."""
         return await blocking(ctx, tutor.improvise, changes=changes, rule=rule, allowed=allowed, tempo_bpm=tempo_bpm,
                               backing=backing, count_in=count_in, choruses=choruses, lights=lights, click=click, sound=sound,
-                              id=id, section=section, voicing=voicing)
+                              id=id, section=section, voicing=voicing, colors=colors)
 
     @server.tool()
     async def listen(ctx: Context, max_seconds: float = 20, stop_after_silence: float = 2.0) -> str:
@@ -509,11 +525,14 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
     async def run_exercise(ctx: Context, steps: list[dict] | None = None, hints: str = "always", hint_delay_s: float = 4.0,
                            exact_keys: bool = False, max_extra: int = 0, timeout_s: float = 45, start_at: int = 1,
                            hand: str = "right", fingers: bool = False, pause_s: float = 12.0,
-                           tempo_bpm: float | None = None) -> str:
+                           tempo_bpm: float | None = None, colors: dict | None = None) -> str:
         """Practise steps in order; each step waits until the player has played it. Steps as
         in demo: chords, inversions, a progression, or single notes for a melody. `hints`:
         "always" lights the keys of each step, "after_delay" only after `hint_delay_s` or a
-        failed try, "never" not at all. Pressed keys turn green (right) or red (wrong).
+        failed try, "never" not at all: root orange, the other notes white, unless colour
+        rules (set_lights colors, or `colors` for this exercise) give them their own; the
+        result's `lights` says which. Pressed keys turn green (right) or red (wrong). Your
+        lights from before come back when it ends.
         Any key that sounds the right note counts unless `exact_keys`. Returns per step:
         result, seconds, attempts, wrong notes. Ends after `timeout_s` (at most 60) at the
         latest: then call again with start_at as returned and no steps to continue.
@@ -528,7 +547,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         `trill` line says how it went: slow or fast, even or lumpy, which note is weaker."""
         return await blocking(ctx, tutor.run_exercise, steps=steps, hints=hints, hint_delay_s=hint_delay_s, exact_keys=exact_keys,
                               max_extra=max_extra, timeout_s=timeout_s, start_at=start_at, hand=hand, fingers=fingers, pause_s=pause_s,
-                              tempo_bpm=tempo_bpm)
+                              tempo_bpm=tempo_bpm, colors=colors)
 
     @server.tool()
     def studio(action: str = "show", values: dict | None = None, name: str | None = None,
@@ -621,7 +640,8 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
 
     @server.tool()
     def stop() -> str:
-        """End a running demo, listen, exercise or replay and switch all tutor lights off."""
+        """End a running demo, listen, exercise or replay and switch all tutor lights off. A
+        drone goes on sounding (drone action stop ends it)."""
         return guard(stop_all)
 
     return server

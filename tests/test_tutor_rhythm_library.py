@@ -299,8 +299,11 @@ def test_the_drone_for_a_raga():
         own = tutor.drone("start", notes=["C4", "G4"], octave=-1, pace_s=0.4)
         assert own["strings"] == ["C3 (0)", "G3 (18)"]
         thread = tutor._drone[0]
-        # stop ends it: the strings are let go and nothing is struck any more
-        assert tutor.stop() == {"stopped": True} and not thread.is_alive() and tutor._drone is None
+        # stopping a demo or an exercise leaves it sounding (20 Dec: each stop ended the drone and
+        # the tutor started it again three times); drone action stop ends it: the strings are let
+        # go and nothing is struck any more
+        assert tutor.stop() == {"stopped": True, "drone": "still sounding (drone action stop ends it)"} and thread.is_alive()
+        assert tutor.drone("stop") == {"drone": "stopped"} and not thread.is_alive() and tutor._drone is None
         assert set(order) <= set(fake.released)
         count = len(fake.sounded)
         time.sleep(0.6)
@@ -309,6 +312,7 @@ def test_the_drone_for_a_raga():
         with pytest.raises(TutorError, match="no raga"):
             tutor.drone("start", raga="Nope")
     finally:
+        tutor.drone("stop")
         tutor.stop()
 
 
@@ -333,9 +337,11 @@ def test_the_drone_has_its_own_instrument_where_one_is_set_up():
         # notes the keyboard has no key for are fine: the drone does not need keys
         low = tutor.drone("start", notes=["C4", "G4"], octave=-4)
         assert low["strings"] == ["C0 (0)", "G0 (18)"] and tanpura.sent[-1][0] == "/tanpura/start"
-        assert tutor.stop() == {"stopped": True} and tanpura.sent[-1] == ("/tanpura/stop",)
+        assert tutor.stop()["drone"].startswith("still sounding") and tanpura.sent[-1][0] == "/tanpura/start"
+        assert tutor.drone("stop") == {"drone": "stopped"} and tanpura.sent[-1] == ("/tanpura/stop",)
         assert tutor.drone("status")["drone"] == "silent" and tutor.drone("stop") == {"drone": "none was sounding"}
     finally:
+        tutor.drone("stop")
         tutor.stop()
         tutor.pump.stop()
 

@@ -551,11 +551,11 @@ def test_a_chord_comes_with_its_root_and_the_finger_colours(tutor, fake):
     colours = {1: "white", 2: "yellow", 3: "green", 4: "cyan", 5: "magenta"}
     assert all(k["finger_light"] == colours[k["finger"]] for k in keys)
     demo = json.loads(text(call(tutor, "demo", {"steps": [{"chord": "C4 major"}], "tempo_bpm": 240, "beats_per_step": 0.5})))
-    assert demo["played"][0]["keys"][0]["role"] == "root" and "orange" in demo["lights"] and "say" in demo
+    assert demo["played"][0]["keys"][0]["role"] == "root" and "root orange" in demo["lights"]["colours"] and "say" in demo
     root = tutor.keyboard.key(demo["played"][0]["keys"][0]["key"])
     assert ((root.board, root.key), (255, 140, 0)) in fake.seen
     lit = json.loads(text(call(tutor, "demo", {"steps": [{"chord": "C4 major"}], "tempo_bpm": 240, "beats_per_step": 0.5, "fingers": True})))
-    assert "finger_light" in lit["lights"]
+    assert "finger_light" in lit["lights"]["colours"]
     # single notes have no root and need no such reminder
     assert "say" not in json.loads(text(call(tutor, "demo", {"steps": [{"note": "C4"}], "tempo_bpm": 240, "beats_per_step": 0.5})))
 

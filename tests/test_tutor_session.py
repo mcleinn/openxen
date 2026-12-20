@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 from tutor.board import BoardError  # noqa: E402
 from tutor.sample import sample_setup  # noqa: E402
 from tutor.osc import Sender  # noqa: E402
-from tutor.session import DEMO_DRONE_GAIN, DEMO_VELOCITY, DIM_BASE, ROLES, Tutor, TutorError  # noqa: E402
+from tutor.session import DEMO_DRONE_GAIN, DEMO_VELOCITY, DIM_BASE, ROLES, Tutor, TutorError, colour_name  # noqa: E402
 from tutor.theory import TheoryError  # noqa: E402
 from tutor.xt import FakeXentool, Xentool, XentoolError  # noqa: E402
 
@@ -289,7 +289,7 @@ def test_find_shape(tutor):
 def test_lights_clear_one_key_only(tutor, fake):
     c, e, g = chord_keys(tutor, "C4")
     out = tutor.set_lights([{"key": c, "role": "root"}, {"key": e}, {"key": g, "color": "#102030"}])
-    assert out == {"lit": sorted([c, e, g]), "count": 3}
+    assert out == {"lit": {"orange": ["C4"], "white": ["E4"], "#102030": ["G4"]}, "keys": sorted([c, e, g]), "count": 3}
     assert fake.overlay_state == {address(tutor, c): ROLES["root"], address(tutor, e): ROLES["target"], address(tutor, g): (16, 32, 48)}
     assert fake.dim_base == DIM_BASE
     tutor.set_lights(clear=[e])
@@ -304,11 +304,94 @@ def test_lights_by_note_light_every_key_of_that_note(tutor, fake):
     tutor.set_lights([{"note": "C4", "role": "rh"}])
     expected = {address(tutor, k["key"]) for k in tutor.keys(note="C4")["keys"]}
     assert set(fake.overlay_state) == expected and len(expected) >= 1
-    for bad in ([{"note": "C"}], [{"key": "k777"}], [{"key": "k101", "role": "sparkle"}], [{"key": "k101", "color": "red"}], [{}]):
+    for bad in ([{"note": "C"}], [{"key": "k777"}], [{"key": "k101", "role": "sparkle"}], [{"key": "k101", "color": "rojo"}], [{}]):
         with pytest.raises((TutorError, BoardError)):
             tutor.set_lights(bad)
     with pytest.raises(TutorError, match='"all" or a list'):
         tutor.set_lights(clear="everything")
+
+
+def test_the_result_says_what_is_lit_by_colour_and_which_keys(tutor, fake):
+    # a note on two keys: every key that sounds it, one of them, or the name in every octave
+    two = next(n for n in ("vE4", "vB4", "E4", "B4") if len(tutor.keys(note=n)["keys"]) == 2)
+    out = tutor.set_lights([{"note": two, "color": "yellow"}, {"note": "C4", "color": "FF8000"}])
+    assert out["lit"] == {"yellow": [f"{two} (2 keys)"], "orange": ["C4"]}
+    out = tutor.set_lights(clear="all", lights=[{"note": two, "color": "yellow"}], keys="exact")
+    assert out["lit"] == {"yellow": [two]} and out["count"] == 1
+    out = tutor.set_lights(clear="all", lights=[{"note": "C", "color": "blue"}], keys="all_octaves")
+    assert out["count"] == len(tutor.keys(note="C")["keys"]) >= 4 and list(out["lit"]) == ["blue"]
+    assert tutor.set_lights()["lit"] == out["lit"]                  # without arguments: what is lit
+    with pytest.raises(TutorError, match="keys must be"):
+        tutor.set_lights([{"note": "C4"}], keys="nearby")
+    with pytest.raises(TutorError, match="a name .* or six hex digits"):
+        tutor.set_lights([{"note": "C4", "color": "sparkly"}])
+
+
+def test_colour_rules_are_kept_by_exercises_and_the_lights_come_back(tutor, fake):
+    # 20 Dec: the teacher lit C orange, E yellow, G blue, B magenta, then run_exercise showed
+    # the root orange and the rest white, and its result did not say so; afterwards the lights
+    # were gone
+    rules = {"C": "orange", "E": "yellow", "G": "blue", "B": "magenta"}
+    out = tutor.set_lights([{"note": n + "4"} for n in rules], colors=rules)       # no colour given: the rules'
+    assert {c: [n.split(" (")[0] for n in ns] for c, ns in out["lit"].items()} == \
+        {"orange": ["C4"], "yellow": ["E4"], "blue": ["G4"], "magenta": ["B4"]}
+    assert out["colour_rules"] == rules
+    before = dict(fake.overlay_state)
+    chord = chord_keys(tutor, "C4", "major7")
+    fake.seen.clear()
+    Player(tutor, fake, [(0.2, "down", chord), (0.2, "up", chord)]).start()
+    ex = tutor.run_exercise([{"chord": "C4 major7"}], timeout_s=10)
+    assert ex["outcome"] == "finished"
+    # the hints were in the teacher's colours, each key in its note's
+    hints = {colour_name(rgb) for addr, rgb in fake.seen if addr in {address(tutor, k) for k in chord}}
+    assert {"orange", "yellow", "blue", "magenta"} <= hints and "white" not in hints
+    assert ex["lights"]["colours"].startswith("C orange, E yellow, G blue, B magenta")
+    assert fake.overlay_state == before and set(ex["lights"]["lit_now"]) == {"orange", "yellow", "blue", "magenta"}
+    # a call's own colours over the rules, for that call only; "reset" removes them
+    Player(tutor, fake, [(0.2, "down", chord), (0.2, "up", chord)]).start()
+    ex = tutor.run_exercise([{"chord": "C4 major7"}], timeout_s=10, colors={"other": "green"})
+    assert "other notes green" in ex["lights"]["colours"] and tutor.set_lights()["colour_rules"] == rules
+    assert "colour_rules" not in tutor.set_lights(colors="reset")
+
+
+def test_set_lights_while_a_demo_runs_changes_the_lights_that_come_back(tutor, fake):
+    done = threading.Event()
+    threading.Thread(target=lambda: (tutor.demo([{"note": "C4", "beats": 2}, {"note": "E4", "beats": 2}], tempo_bpm=120), done.set()),
+                     daemon=True).start()
+    time.sleep(0.3)
+    out = tutor.set_lights([{"note": "G4", "color": "blue"}])
+    assert out["by_the"] == "demo" and out["yours"] == {"blue": ["G4"]} and "lit_now" in out
+    assert done.wait(5)
+    assert tutor.set_lights()["lit"] == {"blue": ["G4"]}
+    tutor.set_lights([{"note": "C4", "color": "red"}])
+    assert tutor.stop()["stopped"] and fake.overlay_state == {}
+
+
+def test_changing_the_pattern_is_one_step_without_a_flash(tutor, fake):
+    # 20 Dec: clear "all" and new lights in one call went out as two changes, and between them
+    # the layout colours came back at full brightness for a moment
+    major = [{"note": n, "color": c} for n, c in (("C4", "FF8000"), ("E4", "FFFF00"), ("G4", "0000FF"), ("B4", "FF00FF"))]
+    minor = [{"note": n, "color": c} for n, c in (("C4", "FF8000"), ("Eb4", "FFFF00"), ("G4", "0000FF"), ("Bb4", "FF00FF"))]
+    tutor.set_lights(clear="all", lights=major)
+    for pattern in (minor, major, minor):
+        before = fake.overlay_calls
+        tutor.set_lights(clear="all", lights=pattern)
+        assert fake.overlay_calls == before + 1
+    assert fake.brightened == 0
+    eb = {address(tutor, k["key"]) for k in tutor.keys(note="Eb4")["keys"]}
+    assert all(fake.overlay_state[a] == (255, 255, 0) for a in eb)
+    assert not any(address(tutor, k["key"]) in fake.overlay_state for k in tutor.keys(note="E4")["keys"])
+    tutor.set_lights(clear="all")
+    assert fake.overlay_state == {} and fake.brightened == 1      # off at the end: that one is meant
+
+
+def test_a_demo_keeps_the_layout_dimmed_between_its_steps(tutor, fake):
+    # a rest or the gap between two steps has no lit key: the layout colours must not flash up there
+    tutor.demo([{"note": "C4", "beats": 1}, {"rest": True, "beats": 1}, {"note": "E4", "beats": 1}], tempo_bpm=240)
+    assert fake.brightened == 1 and not fake.hold        # only once, when the demo is over
+    tutor.set_lights([{"note": "G4", "color": "0000FF"}])
+    tutor.demo([{"note": "C4", "beats": 1}, {"rest": True, "beats": 1}], tempo_bpm=240)
+    assert fake.brightened == 1 and fake.overlay_state      # the teacher's light is back, still dimmed
 
 
 # --- demo, listen, exercise ---

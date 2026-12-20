@@ -67,6 +67,31 @@ ROLE_WORDS = {
     "lh": "blue: left hand", "rh": "green: right hand", "correct": "green while held: right", "wrong": "red while held: wrong",
     "finger1..finger5": "thumb white, index yellow, middle green, ring cyan, little finger magenta",
 }
+# Colours by name: `color` takes these words as well as RRGGBB, and results name what is lit with
+# them (the nearest; an unusual colour is given as RRGGBB).
+COLOUR_NAMES: dict[str, Rgb] = {
+    "white": (255, 255, 255), "dim white": (90, 90, 90), "orange": (255, 140, 0), "yellow": (255, 220, 0),
+    "green": (0, 255, 80), "blue": (0, 90, 255), "cyan": (0, 200, 255), "magenta": (255, 0, 200),
+    "red": (255, 0, 0), "purple": (140, 0, 255), "pink": (255, 105, 180),
+}
+COLOUR_ALIASES = {"grey": "dim white", "gray": "dim white", "violet": "purple", "light blue": "cyan", "turquoise": "cyan"}
+COLOUR_RULE_ROLES = ("root", "other")    # colour rules besides notes: the root of a chord, every other note
+# what each name is called for, besides the colour it sets: the pure colours teachers type
+_NAME_POINTS: list[tuple[str, Rgb]] = list(COLOUR_NAMES.items()) + [
+    ("blue", (0, 0, 255)), ("yellow", (255, 255, 0)), ("magenta", (255, 0, 255)), ("green", (0, 255, 0)),
+    ("cyan", (0, 255, 255)), ("orange", (255, 128, 0)), ("purple", (128, 0, 255)), ("dim white", (128, 128, 128)),
+]
+NAMED_WITHIN = 80       # an RGB this close to one of those points is called by that name
+
+
+def colour_name(rgb: Rgb) -> str:
+    """'orange' for (255, 128, 0); '#102030' for a colour that has no name near it."""
+    name, rgb0 = min(_NAME_POINTS, key=lambda kv: sum((a - b) ** 2 for a, b in zip(kv[1], rgb)))
+    if sum((a - b) ** 2 for a, b in zip(rgb0, rgb)) ** 0.5 <= NAMED_WITHIN:
+        return name
+    return "#%02X%02X%02X" % tuple(rgb)
+
+
 DIM_BASE = 0.2          # layout colours are dimmed to this while tutor lights are on
 DEMO_VELOCITY = 100     # a demo's notes: they have no key pressure, so velocity alone carries them (80 was too quiet, 2026-12-09)
 DEMO_DRONE_GAIN = 0.32  # the tanpura drone during a demo: -10 dB, so the demo is heard over it
@@ -130,6 +155,15 @@ class Lights:
     def __init__(self, client):
         self.client = client
         self.lit: dict[str, tuple[tuple[int, int], Rgb]] = {}   # key id -> (address, colour)
+        self.held = False       # layout colours kept dimmed also while no key is lit
+
+    def hold(self, on: bool) -> None:
+        """While a demo, exercise or light sequence runs, keep the layout colours dimmed also in
+        the moments without a lit key (rests, the gap between two steps): without this they
+        would flash up at full brightness in every gap."""
+        if on != self.held:
+            self.client.overlay(hold=on, dim_base=DIM_BASE if on else None)
+            self.held = on
 
     def show(self, wanted: dict[Key, Rgb]) -> None:
         """Make exactly these keys lit."""
@@ -183,6 +217,13 @@ class Tutor:
         self.practice = practice    # a stand-in keyboard (--fake): nobody sees lights or presses keys
         self.tilt_deg = tilt_deg
         self.lights = Lights(client)
+        # the teacher's colours for notes ("C", "vE4") and roles ("root", "other"), honoured by
+        # every tool that lights notes until changed (set_lights colors)
+        self._colour_rules: dict[str, Rgb] = {}
+        # while a demo, exercise or improvisation lights the keys itself: which, and the teacher's
+        # lights that come back when it ends (set_lights meanwhile changes these)
+        self._lights_owner: str | None = None
+        self._lights_after: dict[str, tuple[tuple[int, int], Rgb]] = {}
         self.hand_model = self.player.hand()    # an average hand until the player's is measured
         self._click_by_midi = True              # until xentool turns out not to know /api/midi
         self.mridangam = mridangam              # OSC sender to the mridangam patch, or None if there is none
@@ -2619,12 +2660,21 @@ class Tutor:
 
     # --- lights ---
 
+    @staticmethod
+    def _rgb(color: str) -> Rgb:
+        """A colour as the teacher writes it: a name (orange, dim white ...) or RRGGBB."""
+        word = re.sub(r"\s+", " ", str(color).strip().lower())
+        word = COLOUR_ALIASES.get(word, word)
+        if word in COLOUR_NAMES:
+            return COLOUR_NAMES[word]
+        h = word.lstrip("#")
+        if not re.fullmatch(r"[0-9a-f]{6}", h):
+            raise TutorError(f"color must be a name ({', '.join(COLOUR_NAMES)}) or six hex digits such as FF8000, not '{color}'")
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
     def _colour(self, role: str | None, color: str | None) -> Rgb:
         if color:
-            h = color.strip().lstrip("#")
-            if not re.fullmatch(r"[0-9a-fA-F]{6}", h):
-                raise TutorError(f"color must be six hex digits such as FF8000, not '{color}'")
-            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+            return self._rgb(color)
         role = (role or "target").strip().lower().replace(" ", "")
         if role in ("1", "2", "3", "4", "5"):
             role = "finger" + role
@@ -2632,37 +2682,160 @@ class Tutor:
             raise TutorError(f"unknown role '{role}'. Roles: {', '.join(ROLES)}; or give color as RRGGBB.")
         return ROLES[role]
 
-    def _keys_of(self, item: dict) -> list[Key]:
+    KEY_CHOICES = ("same_note", "exact", "all_octaves")
+
+    def _keys_of(self, item: dict, keys: str = "same_note", near: Key | None = None) -> list[Key]:
+        """The keys a light stands on. A key id is that key. A note: "same_note" every key that
+        sounds it (a tuning can have the same note on two keys), "exact" one of them (the one
+        nearest `near`, else nearest the middle), "all_octaves" every key of that note name in
+        every octave (a name without octave is enough then)."""
         kb = self.keyboard
         if item.get("key"):
             return [kb.key(item["key"])]
         if item.get("note"):
             pitch, has_octave = kb.tuning.parse(item["note"])
-            if not has_octave:
-                raise TutorError(f"'{item['note']}' needs an octave to be lit (for example {item['note'].strip()}4), or give a key id")
-            found = kb.keys_for_pitch(pitch)
+            if keys == "all_octaves":
+                edo = kb.tuning.edo
+                found = sorted((k for k in kb.keys.values() if k.pitch % edo == pitch % edo), key=lambda k: (k.pitch, k.id))
+            else:
+                if not has_octave:
+                    raise TutorError(f"'{item['note']}' needs an octave to be lit (for example {item['note'].strip()}4), "
+                                     "or give a key id, or keys \"all_octaves\" for that note in every octave")
+                found = kb.keys_for_pitch(pitch, near=near or kb.centre())
+                if keys == "exact":
+                    found = found[:1]
             if not found:
                 raise TutorError(f"this keyboard has no key for {item['note']}")
             return found
         raise TutorError("each light needs a key (id) or a note (name with octave)")
 
-    def set_lights(self, lights: list[dict] | None = None, clear: list[str] | str | None = None) -> dict:
-        """`lights`: [{key or note, role or color}]; `clear`: "all" or key ids."""
+    # colour rules: the teacher's colours for notes and roles, used wherever notes are lit
+
+    def _set_colour_rules(self, colors) -> None:
+        """`colors`: {"C": "orange", "vE4": "FFFF00", "root": "orange", "other": "white"}; a value
+        "none" removes that rule; the word "reset" instead of the dict removes them all."""
+        if isinstance(colors, str):
+            if colors.strip().lower() != "reset":
+                raise TutorError('colors must be {note or role: colour} or "reset"')
+            self._colour_rules = {}
+            return
+        if not isinstance(colors, dict):
+            raise TutorError('colors must be {note or role: colour}, e.g. {"C": "orange", "root": "orange"}, or "reset"')
+        rules = dict(self._colour_rules)
+        for name, colour in colors.items():
+            name = str(name).strip()
+            if name.lower() not in COLOUR_RULE_ROLES:
+                self.keyboard.tuning.parse(name)        # a note of this tuning (an error says why not)
+            else:
+                name = name.lower()
+            if colour is None or str(colour).strip().lower() in ("none", "off", ""):
+                rules.pop(name, None)
+            else:
+                rules[name] = self._rgb(colour)
+        self._colour_rules = rules
+
+    def _rules_with(self, colors=None) -> dict[str, Rgb]:
+        """The standing rules, with a call's own `colors` over them (for that call only)."""
+        if not colors:
+            return self._colour_rules
+        saved = self._colour_rules
+        try:
+            self._set_colour_rules(colors)
+            return self._colour_rules
+        finally:
+            self._colour_rules = saved
+
+    def _rule_colour(self, key: Key, root: bool, rules: dict[str, Rgb]) -> Rgb | None:
+        """The rule's colour for a key: the exact note first, then its note name in any octave,
+        then root or other. None if no rule speaks of it."""
+        t = self.keyboard.tuning
+        by_name = None
+        for name, rgb in rules.items():
+            if name in COLOUR_RULE_ROLES:
+                continue
+            try:
+                pitch, has_octave = t.parse(name)
+            except Exception:           # a rule from another tuning that this one cannot write
+                continue
+            if has_octave and pitch == key.pitch:
+                return rgb
+            if not has_octave and pitch % t.edo == key.pitch % t.edo:
+                by_name = rgb
+        if by_name is not None:
+            return by_name
+        return rules.get("root" if root else "other")
+
+    def _ruled(self, wanted: dict[Key, Rgb], roots: set[str], rules: dict[str, Rgb], keep: tuple[Rgb, ...] = ()) -> dict[Key, Rgb]:
+        """Lights as a tool would show them, recoloured by the teacher's rules. Colours in `keep`
+        (finger colours the teacher asked for, green and red for right and wrong) stay."""
+        if not rules:
+            return wanted
+        out = {}
+        for k, rgb in wanted.items():
+            ruled = None if rgb in keep else self._rule_colour(k, k.id in roots, rules)
+            out[k] = ruled or rgb
+        return out
+
+    def _lit_words(self, lit: dict | None = None) -> dict[str, list[str]]:
+        """What is lit, as the player sees it: colour name -> notes ("E4 (2 keys)" when the
+        note is lit on more than one key)."""
         kb = self.keyboard
+        groups: dict[str, dict[int, int]] = {}
+        for kid, (_, rgb) in (self.lights.lit if lit is None else lit).items():
+            try:
+                k = kb.key(kid)
+            except Exception:
+                continue
+            pitches = groups.setdefault(colour_name(rgb), {})
+            pitches[k.pitch] = pitches.get(k.pitch, 0) + 1
+        return {name: [kb.tuning.label(p).split(" (")[0] + (f" ({n} keys)" if n > 1 else "") for p, n in sorted(pitches.items())]
+                for name, pitches in groups.items()}
+
+    def _rules_words(self, rules: dict[str, Rgb] | None = None) -> dict[str, str]:
+        rules = self._colour_rules if rules is None else rules
+        return {name: colour_name(rgb) for name, rgb in rules.items()}
+
+    def set_lights(self, lights: list[dict] | None = None, clear: list[str] | str | None = None, colors=None,
+                   keys: str = "same_note") -> dict:
+        """`lights`: [{key or note, role or color}]; `clear`: "all" or key ids; `colors`: the
+        standing colour rules; `keys`: which keys a note stands on. Without arguments: what is lit."""
+        kb = self.keyboard
+        keys = (keys or "same_note").strip().lower()
+        if keys not in self.KEY_CHOICES:
+            raise TutorError(f"keys must be one of: {', '.join(self.KEY_CHOICES)}")
+        if colors is not None:
+            self._set_colour_rules(colors)
+        # the new state is worked out first and sent as one change: clearing first and then
+        # lighting would let the layout colours flash up in between
+        owner = self._lights_owner
+        mine = self._lights_after if owner else self.lights.lit
         if clear == "all":
-            self.lights.clear()
+            new = {}
         elif clear:
             if isinstance(clear, str):
                 raise TutorError('clear must be "all" or a list of key ids')
-            self.lights.remove([kb.key(k) for k in clear])
-        wanted: dict[Key, Rgb] = {}
+            gone = {kb.key(k).id for k in clear}
+            new = {kid: v for kid, v in mine.items() if kid not in gone}
+        else:
+            new = dict(mine)
+        near = None
         for item in lights or []:
+            explicit = item.get("role") or item.get("color")
             rgb = self._colour(item.get("role"), item.get("color"))
-            for k in self._keys_of(item):
-                wanted[k] = rgb
-        if wanted:
-            self.lights.add(wanted)
-        out = {"lit": sorted(self.lights.lit), "count": len(self.lights.lit)}
+            for k in self._keys_of(item, item.get("keys") or keys, near):
+                near = k
+                colour = rgb if explicit else (self._rule_colour(k, False, self._colour_rules) or rgb)
+                new[k.id] = ((k.board, k.key), colour)
+        if owner:
+            self._lights_after = new
+            out = {"lit_now": self._lit_words(), "by_the": owner,
+                   "yours": self._lit_words(new), "keys": sorted(new), "count": len(new),
+                   "note": f"The {owner} that is running lights the keys itself now; your lights above show when it ends."}
+        else:
+            self.lights.restore(new)
+            out = {"lit": self._lit_words(), "keys": sorted(self.lights.lit), "count": len(self.lights.lit)}
+        if self._colour_rules:
+            out["colour_rules"] = self._rules_words()
         if self.practice:
             out["practice_mode"] = "No real keyboard is attached: the player sees none of these lights."
         return out
@@ -2876,14 +3049,40 @@ class Tutor:
                        "'by_itself_also' are other good fingerings of that step alone.",
         }
 
-    def _hint_colours(self, step: Step, fingers: bool, info: dict | None = None) -> dict[Key, Rgb]:
+    def _hint_colours(self, step: Step, fingers: bool, info: dict | None = None, rules: dict[str, Rgb] | None = None) -> dict[Key, Rgb]:
+        """The keys of a step: by finger when asked for, else root orange and the rest white,
+        recoloured by the teacher's colour rules (`rules`, else the standing ones)."""
         kb = self.keyboard
         keys = [kb.key(k) for k in step.keys]
         by_finger = {k["key"]: k["finger"] for k in (info or {}).get("keys", []) if "finger" in k}
         if fingers and by_finger:
             return {k: ROLES[f"finger{by_finger[k.id]}"] if k.id in by_finger else ROLES["target"] for k in keys}
         roots = {k["key"] for k in (info or {}).get("keys", []) if k.get("role") == "root"}
-        return {k: ROLES["root"] if k.id in roots else ROLES["target"] for k in keys}
+        plain = {k: ROLES["root"] if k.id in roots else ROLES["target"] for k in keys}
+        return self._ruled(plain, roots, self._colour_rules if rules is None else rules)
+
+    def _own_lights(self, who: str) -> None:
+        """A demo, exercise or improvisation starts lighting the keys itself: the teacher's lights
+        are kept aside (set_lights changes them meanwhile) and come back at its end."""
+        self._lights_after = dict(self.lights.lit)
+        self._lights_owner = who
+        self.lights.hold(True)          # no flash of the layout colours between its steps
+
+    def _give_back_lights(self) -> None:
+        after, self._lights_after, self._lights_owner = self._lights_after, {}, None
+        self.lights.restore(after)
+        self.lights.hold(False)
+
+    def _lights_told(self, rules: dict[str, Rgb], fingers: bool = False) -> dict:
+        """For a tool's result: which colours it showed, and what is lit now that it is over."""
+        if fingers:
+            colours = "each key in its finger's colour (finger_light): " + ", ".join(f"{n} {c}" for n, c in FINGER_LIGHTS.items())
+        else:
+            parts = [f"{n} {colour_name(rgb)}" for n, rgb in rules.items() if n not in COLOUR_RULE_ROLES]
+            parts.append(f"root {colour_name(rules['root']) if 'root' in rules else 'orange'}")
+            parts.append(f"other notes {colour_name(rules['other']) if 'other' in rules else 'white'}")
+            colours = ", ".join(parts)
+        return {"colours": colours, "lit_now": self._lit_words() or "nothing (the layout's own colours)"}
 
     def _need_player(self, what: str) -> None:
         if self.practice:
@@ -2895,16 +3094,22 @@ class Tutor:
         self._cancel.clear()
 
     def stop(self) -> dict:
-        """End whatever is running and switch the tutor's lights off."""
+        """End whatever is running and switch the tutor's lights off. A drone goes on: it is the
+        ground under the lesson, and stopping a demo must not restart its rhythm (only drone
+        action stop ends it)."""
         self._cancel.set()
-        self._drone_end()
         self._play_end()
         try:
             self.client.notes(off=[addr for addr, _ in self.lights.lit.values()])
         except XentoolError:
             pass
+        self._lights_after = {}         # stop switches every tutor light off, also those a running tool would give back
         self.lights.clear()
-        return {"stopped": True}
+        self.lights.hold(False)
+        out = {"stopped": True}
+        if self._drone:
+            out["drone"] = "still sounding (drone action stop ends it)"
+        return out
 
     # --- playing a piece of the library ---
 
@@ -3085,7 +3290,7 @@ class Tutor:
 
     def demo(self, steps: list[dict], tempo_bpm: float = 60, beats_per_step: float = 2, hand: str = "right",
              fingers: bool = False, repeat: int = 1, outline: bool = False, progress: Progress | None = None,
-             trill_rate: float | None = None) -> dict:
+             trill_rate: float | None = None, colors: dict | None = None) -> dict:
         """Play and light steps in time. A step {"rest": true, "beats": n} is a silence.
         `repeat` plays the whole figure several times; `outline` keeps all its keys dimly
         lit while the note that sounds is bright. A trill step sounds as an even alternation
@@ -3123,7 +3328,12 @@ class Tutor:
         self._begin()
         kb = self.keyboard
         played = 0
-        lights_before = dict(self.lights.lit)       # shown again when the demo ends
+        try:
+            rules = self._rules_with(colors)
+        except TutorError:
+            self._activity.release()
+            raise
+        self._own_lights("demo")                    # the teacher's lights come back when it ends
         ducked = self._duck_drone(True)
         dim = {kb.key(k): ROLES["next"] for step in resolved for k in step.keys} if outline else {}
         strokes: list[tuple[float, list[Key], int]] = []        # of trills that are sounding: when, keys, length in ms
@@ -3150,7 +3360,7 @@ class Tutor:
                         self.lights.show(dim)
                         wait(rest_s[i])
                     keys = [kb.key(k) for k in step.keys]
-                    self.lights.show({**dim, **self._hint_colours(step, fingers, told[i])})
+                    self.lights.show({**dim, **self._hint_colours(step, fingers, told[i], rules)})
                     step_s = once[i]
                     if step.trill:
                         rate = trills.demo_rate(told[i].get("stroke_beats"), tempo_bpm, trill_rate)
@@ -3177,10 +3387,10 @@ class Tutor:
         finally:
             if ducked:
                 self._duck_drone(False)
-            self.lights.restore(lights_before)
+            self._give_back_lights()
             self._activity.release()
         out = {"played": told[:played], "stopped_early": played < len(resolved) or self._cancel.is_set(),
-               "lights": "each key in its finger's colour (finger_light)" if fingers else "the root of a chord orange, its other notes white"}
+               "lights": self._lights_told(rules, fingers)}
         if rates:
             out["trills"] = (f"played as an even alternation at about {min(rates):g} strokes a second, starting on the main note, both keys lit: "
                              f"the rate, not a number of strokes. Slower: a lower tempo_bpm, or trill_rate = strokes a second.")
@@ -3682,7 +3892,7 @@ class Tutor:
             pitches = [p + int(octave) * t.edo for p in pitches]
             self._drone_end()
             told = {"strings": [t.label(p) for p in pitches], **told, "sound": "tanpura",
-                    "pace": f"one string every {pace_s:g} s, round and round, until drone action stop (stop ends it too)"}
+                    "pace": f"one string every {pace_s:g} s, round and round, until drone action stop (the stop tool leaves it sounding)"}
             self.tanpura.send("/tanpura/start", float(pace_s), max(1, min(int(loudness), 127)) / 127.0, *[float(t.hz(p)) for p in pitches])
             self._drone = (None, None, told)
             return {"drone": "sounding", **told,
@@ -3703,7 +3913,7 @@ class Tutor:
         self._drone_end()
         stop = threading.Event()
         told = {"strings": [t.label(k.pitch) for k in keys], **told,
-                "pace": f"one string every {pace_s:g} s, round and round, until drone action stop (stop ends it too)"}
+                "pace": f"one string every {pace_s:g} s, round and round, until drone action stop (the stop tool leaves it sounding)"}
         if moved:
             told["moved_an_octave"] = moved
         if missing:
@@ -3721,7 +3931,8 @@ class Tutor:
     def improvise(self, changes: list[dict] | None = None, rule: str = "free", allowed: list[str] | None = None, tempo_bpm: float = 90,
                   backing: str = "chords", count_in: int = 4, choruses: int = 1, lights: bool = True,
                   click: bool = True, sound: str = "click", progress: Progress | None = None,
-                  id: str | None = None, section: str | int | None = None, voicing: str = "full") -> dict:
+                  id: str | None = None, section: str | int | None = None, voicing: str = "full",
+                  colors: dict | None = None) -> dict:
         """The player improvises over chord changes while the server keeps time: it sounds
         a backing, lights the notes of the current chord, records what is played against
         which chord, and checks one simple rule. The changes are given as steps, or taken
@@ -3774,10 +3985,17 @@ class Tutor:
             raise TutorError(f"this would take {total:.0f} s; at most {IMPROVISE_MAX_S:.0f} s fit in one call. Fewer choruses, a faster tempo, or one section at a time.")
 
         def chord_lights(chord: dict) -> dict[Key, Rgb]:
-            return {k: ROLES["root"] if k.pitch % edo == chord["root_pc"] else ROLES["next"]
-                    for k in kb.keys.values() if k.pitch % edo in chord["pcs"]}
+            plain = {k: ROLES["root"] if k.pitch % edo == chord["root_pc"] else ROLES["next"]
+                     for k in kb.keys.values() if k.pitch % edo in chord["pcs"]}
+            return self._ruled(plain, {k.id for k, rgb in plain.items() if rgb == ROLES["root"]}, rules)
 
         self._begin()
+        try:
+            rules = self._rules_with(colors)
+        except TutorError:
+            self._activity.release()
+            raise
+        self._own_lights("improvisation")
         q = self.pump.subscribe()
         takes: list[list[tuple[float, int]]] = [[] for _ in form]     # per chord: (seconds after its start, pitch)
         stopped = False
@@ -3838,7 +4056,7 @@ class Tutor:
             stopped = stopped or self._cancel.is_set()
         finally:
             self.pump.unsubscribe(q)
-            self.lights.clear()
+            self._give_back_lights()
             self._activity.release()
             self._told_until_now()
 
@@ -3896,6 +4114,8 @@ class Tutor:
                                                       "; not calibrated (rhythm action calibrate), so the mean includes the equipment's delay")
             out["timing"] = timing
         out["per_chord"] = report
+        if lights:
+            out["lights"] = self._lights_told(rules)
         out["what_now"] = ("Respond to the music first, then to the rule: name one thing that worked (a note that landed, a rest, a shape) "
                            "and one thing to try next. Silence is part of a solo, not a mistake."
                            if notes_total else "Nothing was played. Ask whether the task was clear, play an example with demo, and try again slower.")
@@ -4075,7 +4295,7 @@ class Tutor:
     def run_exercise(self, steps: list[dict] | None = None, hints: str = "always", hint_delay_s: float = 4.0,
                      exact_keys: bool = False, max_extra: int = 0, timeout_s: float = 45, start_at: int = 1,
                      hand: str = "right", fingers: bool = False, pause_s: float = PAUSE_S,
-                     progress: Progress | None = None, tempo_bpm: float | None = None) -> dict:
+                     progress: Progress | None = None, tempo_bpm: float | None = None, colors: dict | None = None) -> dict:
         """Wait mode: light each step's keys (per `hints`), wait until the player plays it,
         show right and wrong presses, go on. Returns when all steps are done, the time
         limit is reached, `stop` is called, or the player has tried a step and then stopped:
@@ -4103,6 +4323,12 @@ class Tutor:
         except ValueError as e:
             raise TutorError(str(e)) from e
         self._begin()
+        try:
+            rules = self._rules_with(colors)
+        except TutorError:
+            self._activity.release()
+            raise
+        self._own_lights("exercise")
         q = self.pump.subscribe()
         hint: dict[Key, Rgb] = {}
         marks: dict[Key, Rgb] = {}
@@ -4111,7 +4337,7 @@ class Tutor:
             nonlocal hint
             for a in actions:
                 if isinstance(a, ShowHint):
-                    hint = self._hint_colours(resolved[a.step], fingers, told[a.step])
+                    hint = self._hint_colours(resolved[a.step], fingers, told[a.step], rules)
                 elif isinstance(a, Mark):
                     marks[kb.key(a.key)] = ROLES["correct" if a.correct else "wrong"]
                 elif isinstance(a, Unmark):
@@ -4163,7 +4389,7 @@ class Tutor:
                     tried = []      # that step is done; the next one starts fresh
         finally:
             self.pump.unsubscribe(q)
-            self.lights.clear()
+            self._give_back_lights()
             self._activity.release()
             self._told_until_now()      # what was played in the exercise is judged in its result
 
@@ -4204,6 +4430,8 @@ class Tutor:
                                "finding keys takes time on this keyboard.")
         if outcome != "finished":
             out["continue_with"] = f"run_exercise with start_at={ex.index + 1} and no steps repeats from where the player was"
+        if hints != "never":
+            out["lights"] = self._lights_told(rules, fingers)
         if any(step.trill for step in resolved):
             out["trills"] = (f"A trill step is judged by its effect, when the player stops trilling: the two sides taking turns at least "
                              f"{trills.MIN_CHANGES} times, every note of both struck, started on the main note, no other key, not too lumpy"

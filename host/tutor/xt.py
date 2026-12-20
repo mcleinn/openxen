@@ -64,7 +64,11 @@ class Xentool:
         params = {} if after is None else {"after": after, "wait_ms": wait_ms}
         return self._call("GET", "/api/events", params=params, timeout=self.timeout + wait_ms / 1000)
 
-    def overlay(self, set: dict[Address, Rgb] | None = None, clear: list[Address] | str | None = None, dim_base: float | None = None) -> None:
+    def overlay(self, set: dict[Address, Rgb] | None = None, clear: list[Address] | str | None = None, dim_base: float | None = None,
+                hold: bool | None = None) -> None:
+        """One change of the tutor's colours: first `clear`, then `set`, in one step (no flash between).
+        `hold` true keeps the layout colours dimmed also while no key is lit (between the notes of a
+        light sequence), false releases that."""
         body: dict = {}
         if clear is not None:
             body["clear"] = clear if isinstance(clear, str) else [list(a) for a in clear]
@@ -72,6 +76,8 @@ class Xentool:
             body["set"] = [{"board": b, "key": k, "rgb": _hex(rgb)} for (b, k), rgb in set.items()]
         if dim_base is not None:
             body["dim_base"] = dim_base
+        if hold is not None:
+            body["hold"] = bool(hold)
         if body:
             self._call("POST", "/api/leds/overlay", json=body)
 
@@ -319,6 +325,8 @@ class FakeXentool:
         self.overlay_state: dict[Address, Rgb] = {}
         self.dim_base: float | None = None
         self.overlay_calls = 0
+        self.hold = False                # layout colours kept dimmed also without lit keys
+        self.brightened = 0              # times the layout colours came back at full brightness
         self.seen: set[tuple[Address, Rgb]] = set()     # every (key, colour) ever lit
         self.sounded: list[tuple[Address, int, int | None]] = []
         self.clicks: list[tuple[int, int, int, int]] = []      # (channel, note, velocity, ms) sent with midi()
@@ -354,8 +362,10 @@ class FakeXentool:
             after = min(after, len(self._events))
             return {"next": len(self._events), "missed": False, "events": list(self._events[after:])}
 
-    def overlay(self, set: dict[Address, Rgb] | None = None, clear: list[Address] | str | None = None, dim_base: float | None = None) -> None:
+    def overlay(self, set: dict[Address, Rgb] | None = None, clear: list[Address] | str | None = None, dim_base: float | None = None,
+                hold: bool | None = None) -> None:
         self.overlay_calls += 1
+        dimmed_before = bool(self.overlay_state) or self.hold
         if clear == "all":
             self.overlay_state.clear()
         elif clear:
@@ -366,6 +376,10 @@ class FakeXentool:
             self.seen.add((tuple(a), rgb))
         if dim_base is not None:
             self.dim_base = dim_base
+        if hold is not None:
+            self.hold = bool(hold)
+        if dimmed_before and not (self.overlay_state or self.hold):
+            self.brightened += 1        # the layout colours came back at full brightness
 
     def notes(self, on=None, off=None) -> None:
         self.sounded.extend(on or [])
