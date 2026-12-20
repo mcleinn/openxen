@@ -3542,7 +3542,8 @@ class Tutor:
                                      + ("the tutor has no address of the piano patch (--piano-meter)" if self.piano is None
                                         else "xentool does not say which MIDI channel each key sounds on (update xentool)"))
             else:
-                told["expression_per_note"] = f"{' and '.join(kinds)} on {len(voiced)} notes, each on its own voice of the piano"
+                told["expression_per_note"] = (f"{' and '.join(kinds)} on {len(voiced)} note{'s' if len(voiced) != 1 else ''}, "
+                                               f"each on its own voice of the piano")
         if written:
             told["approximated"] = f"written for {piece['tuning']} notes per octave, played on the nearest notes of {t.edo}"
         if piece.get("checked"):
