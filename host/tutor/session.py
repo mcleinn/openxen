@@ -227,6 +227,7 @@ class Tutor:
         # scores the teacher saved (play_score save), next to the player's file; in memory without one
         self.scores = score_mod.Store(Path(self.player.path).parent / "scores" if getattr(self.player, "path", None) else None)
         self._drone_clock: tuple[float, float, int] | None = None      # when the drone started, seconds per string, strings
+        self._last_score = None         # the score that played last (play_score check compares the player with it)
         self._lights_after: dict[str, tuple[tuple[int, int], Rgb]] = {}
         self.hand_model = self.player.hand()    # an average hand until the player's is measured
         self._click_by_midi = True              # until xentool turns out not to know /api/midi
@@ -3163,14 +3164,14 @@ class Tutor:
         return self.play_score(action, id=id, from_bar=from_bar, to_bar=to_bar, part=part, speed=speed, tempo_bpm=tempo_bpm,
                                nearest=nearest, output="both" if lights else "sound", octave=octave, section=section)
 
-    PLAY_ACTIONS = ("start", "stop", "status", "tempo", "pause", "resume", "jump", "colors", "save", "list", "show", "delete")
+    PLAY_ACTIONS = ("start", "stop", "status", "check", "tempo", "pause", "resume", "jump", "colors", "save", "list", "show", "delete")
 
     def play_score(self, action: str = "start", id: str | None = None, score: dict | None = None, name: str | None = None,
                    from_bar: int = 1, to_bar: int | None = None, section: str | int | None = None, part: str = "both",
                    output: str | dict | None = None, keys: str = "exact", speed: float = 1.0, tempo_bpm: float | None = None,
                    follow: str | None = None, over_beats: float = 0.0, lead_beats: float = 0.0, repeat: int = 1,
                    nearest: bool = False, octave: int | None = None, colors: dict | None = None,
-                   voice_colors: dict | None = None, bar: int | None = None, pressure=None) -> dict:
+                   voice_colors: dict | None = None, bar: int | None = None, pressure=None, level: str = "beginner") -> dict:
         """Play a score on one master clock: a library composition (`id`), a score the teacher
         writes (`score`, see score.py) or saved (`name`), sounded, shown as key presses, or both.
         start | stop | status | tempo | pause | resume | jump | colors | save | list | show | delete."""
@@ -3184,6 +3185,11 @@ class Tutor:
             if not run:
                 return {"playing": "no"}
             return {"playing": "yes", **self._playing[2], **self._score_where(run)}
+        if action == "check":
+            last = run or self._last_score
+            if not last:
+                raise TutorError("no score has played to compare with; start one, let the player play along, then check")
+            return self._score_check(last, level)
         if action == "save":
             if not name or not score:
                 raise TutorError("save needs a name and the score")
@@ -3211,6 +3217,87 @@ class Tutor:
             return self._score_control(run, action, speed, tempo_bpm, over_beats, bar, section, colors, voice_colors)
         return self._score_start(id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
                                  lead_beats, repeat, nearest, octave, colors, voice_colors, pressure)
+
+    def _score_check(self, run, level: str) -> dict:
+        """The player's playing against what the score showed or sounded, in its most recent pass
+        that the player played in: right, missing, wrong and extra notes, early or late against the
+        moments the score struck its notes (the player's measured offset taken away), by bar, and
+        the dynamics against the marks. The player's part: the voices shown as keys (else all)."""
+        from . import expression
+        if level not in playalong.R.BANDS:
+            raise TutorError(f"level must be one of: {', '.join(playalong.R.BANDS)}")
+        plan_, clock, info = run.plan, run.clock, run.info
+        length = plan_.length
+        mine = [s for s, o in run.outputs.items() if o in ("keys", "both")] or list(run.outputs)
+        log = [e for e in list(run.log) if e[2] in mine]
+        now = time.monotonic()
+        offset = (self.player.offset_ms or 0.0) / 1000
+        if not log:
+            return {"checked": "nothing yet: the score has not reached its first note"}
+        with self._memory_lock:
+            presses = [dict(n) for n in self._memory if n["start"] >= log[0][0] - 1.0]
+        passes = sorted({e[3] for e in log})
+        chosen = passes[-1]
+        for p in reversed(passes):          # the latest pass in which the player played
+            w = [e[0] for e in log if e[3] == p]
+            if any(min(w) - 0.5 <= n["start"] - offset <= max(w) + 1.0 for n in presses):
+                chosen = p
+                break
+        entries = [e for e in log if e[3] == chosen and e[0] <= now - 0.4]       # notes due just now may still come
+        if not entries:
+            return {"checked": "nothing yet: wait a moment after the notes, then check"}
+        origin = clock.wall(chosen * length) if length > 0 else entries[0][0]
+        bpm0 = plan_.bars[0][2]
+        by_n = {b["n"]: b for b in info["piece"]["score"]}
+        notes = []
+        for wall, pitch, staff, _, i in entries:
+            it = plan_.items[i]
+            notes.append(playalong.Note(q=it.t * bpm0 / 60.0, at=wall - origin, bar=it.bar, beat=it.beat, hand=staff, pitch=pitch,
+                                        quarters=max(0.05, it.dur * bpm0 / 60.0)))
+        groups = playalong.groups_of(notes)
+        first_bar, last_bar = notes[0].bar, max(n.bar for n in notes)
+        rows = []
+        for k, (n, start, bpm) in enumerate(plan_.bars):
+            if not first_bar <= n <= last_bar:
+                continue
+            end = plan_.bars[k + 1][1] if k + 1 < len(plan_.bars) else length
+            at = clock.wall(chosen * length + start) - origin
+            rows.append(playalong.Bar(n, start * bpm0 / 60.0, at, (end - start) * bpm / 60.0, (end - start) / clock.rate, bpm * clock.rate,
+                                      by_n.get(n, {}).get("time", "4/4")))
+        window = (entries[0][0] - 1.0, entries[-1][0] + 1.5)
+        played = [playalong.Played(n["start"] - offset - origin, n["pitch"], None if n["end"] is None else n["end"] - offset - origin,
+                                   n.get("velocity") or None)
+                  for n in presses if window[0] <= n["start"] - offset <= window[1]]
+        played.sort(key=lambda p: p.t)
+        reach = {r.n: max(1.0, 2 * 60.0 / r.bpm) for r in rows}
+        extras = playalong.align(groups, played, [g.at for g in groups], [reach.get(g.bar, 1.0) for g in groups])
+        result = playalong.judge(groups, rows, extras, "click", level, self.keyboard.tuning.label, CHORD_WINDOW_S,
+                                 self.player.offset_ms is not None)
+        facts = result.pop("_facts", None)
+        if facts:
+            result["practise_next"] = playalong.advice(facts, "click", "slower (play_score tempo with a lower speed)",
+                                                       "faster (play_score tempo)", self.player.offset_ms is not None)
+
+        def no_click(v):            # the judge speaks of a click; here the score is what the player follows
+            if isinstance(v, str):
+                return v.replace("the click's", "the score's").replace("the click", "the score")
+            if isinstance(v, dict):
+                return {k: no_click(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [no_click(x) for x in v]
+            return v
+        result = no_click(result)
+        out = {"checked": f"pass {chosen + 1}, bars {first_bar}-{last_bar}" if last_bar > first_bar else f"pass {chosen + 1}, bar {first_bar}",
+               "against": "the moments the score showed or sounded each note" + ("" if self.player.offset_ms is not None else
+                          "; not calibrated (rhythm action calibrate), so early and late include the equipment's delay"),
+               **result}
+        dyn = expression.judge_dynamics(info["piece"], [(n.bar, n.beat, n.hand, n.velocity) for g in groups for n in g.notes
+                                                        if n.kind == "note" and n.played is not None])
+        if dyn:
+            out["dynamics"] = dyn
+        out["what_now"] = ("Tell the player in plain words how it went: the notes, then the time, then the loudness if marked; one "
+                           "or two things, then what to do next (slower with play_score tempo, a section again with jump).")
+        return out
 
     def _score_where(self, run) -> dict:
         info = run.info
@@ -3418,7 +3505,9 @@ class Tutor:
         lead = max(0.0, float(lead_beats or 0)) * 60.0 / base_bpm * beat_q
         clock = score_mod.Clock(rate, start)
         run = score_mod.Run(planned, clock, outputs, colour_of, show, notes, lead, repeat, on_end=ended, press=press)
+        info["piece"] = piece
         run.info = info
+        self._last_score = run
         told = {"piece": piece["title"], "bars": f"{from_bar}-{to_bar}" if to_bar > from_bar else str(from_bar), "part": part,
                 "seconds": round(planned.length / rate, 1), "notes": len(planned.items),
                 "output": {("right hand" if s == "upper" else "left hand"): o for s, o in outputs.items()

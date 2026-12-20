@@ -301,3 +301,113 @@ class Performance:
         start = self.starts[self._index[id(bar)]] + float(beat)
         short = self._short.get(("right" if staff == "upper" else "left", round(start, 4)), 1.0)
         return self._span(start, start + float(dur)) * quarter * short
+
+
+# --- judging the player's dynamics against the marks ---
+
+CLEAR_CHANGE = 6        # strokes changing this much (velocity, 1-127) over a crescendo or diminuendo is heard
+CLEAR_CONTRAST = 8      # two dynamic levels this far apart in the player's strokes are told apart
+SHARE = 0.3             # ... and at least this share of what the marks ask for
+
+
+def _line(points: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """Least squares line (slope, intercept) through (time, velocity)."""
+    if len(points) < 2:
+        return None
+    mt = sum(t for t, _ in points) / len(points)
+    mv = sum(v for _, v in points) / len(points)
+    var = sum((t - mt) ** 2 for t, _ in points)
+    if var <= 1e-9:
+        return None
+    slope = sum((t - mt) * (v - mv) for t, v in points) / var
+    return slope, mv - slope * mt
+
+
+def _level_name(value: float) -> str:
+    return min(LEVELS, key=lambda k: abs(LEVELS[k] - value)) if value else "?"
+
+
+def judge_dynamics(piece: dict, played: list[tuple[int, float, str, int | None]]) -> dict | None:
+    """How the player's loudness followed the marks: `played` = the matched notes as (bar number,
+    beat, staff upper|lower, stroke velocity). Judged within the player's own playing (their
+    strokes against each other), not against fixed values, because what a stroke gives depends on
+    the keyboard's touch settings. None if the bars have no dynamics or too few notes."""
+    perform = Performance(piece)
+    if not perform.dynamics:
+        return None
+    by_n = {b["n"]: b for b in perform.bars}
+    starts = perform.starts
+
+    def at(t: float) -> str:
+        i = max(0, min(len(perform.bars) - 1, next((k for k in range(len(starts) - 1) if starts[k] <= t + 1e-9 < starts[k + 1]),
+                                                   len(perform.bars) - 1)))
+        beat = t - starts[i]
+        return f"bar {perform.bars[i]['n']}" + (f" beat {beat + 1:g}" if beat > 1e-6 else "")
+
+    points: dict[str, list[tuple[float, float]]] = {"right": [], "left": []}
+    for n, beat, staff, velocity in played:
+        if velocity and n in by_n:
+            points["right" if staff == "upper" else "left"].append((starts[perform._index[id(by_n[n])]] + float(beat), float(velocity)))
+    shapes, levels, good, work = [], [], 0, 0
+    for hand in ("right", "left"):
+        mine = sorted(points[hand])
+        if len(mine) < 3:
+            continue
+        lo, hi = mine[0][0], mine[-1][0]
+        ramps = perform._ramps[hand]
+        for a, b, v0, v1 in ramps:
+            inside = [(t, v) for t, v in mine if a - 1e-6 <= t <= b + 0.26]       # the note the span arrives on counts
+            if len(inside) < 3:
+                continue
+            fit = _line(inside)
+            if fit is None:
+                continue
+            first, last = fit[0] * a + fit[1], fit[0] * b + fit[1]
+            change, want = last - first, v1 - v0
+            kind = "crescendo" if want > 0 else "diminuendo"
+            if change * (1 if want > 0 else -1) >= max(CLEAR_CHANGE, SHARE * abs(want)):
+                verdict, ok = ("grew" if want > 0 else "fell") + " as written", True
+            elif abs(change) < CLEAR_CHANGE:
+                verdict, ok = "stayed about level", False
+            elif change * want < 0:
+                verdict, ok = f"went the other way ({'softer' if want > 0 else 'louder'})", False
+            else:
+                verdict, ok = ("grew" if want > 0 else "fell") + " only a little", False
+            good, work = good + ok, work + (not ok)
+            shapes.append(f"{kind}, {hand} hand, {at(a)} to {at(b)} ({_level_name(v0)} to {_level_name(v1)} as written): your strokes went "
+                          f"from about {first:.0f} to {last:.0f}, {verdict}")
+        # levels: the stretches between two dynamic marks, outside the ramps
+        marks = sorted(t for t, _ in perform._steps[hand])
+        regions = []
+        for k, t0 in enumerate(marks):
+            t1 = marks[k + 1] if k + 1 < len(marks) else float("inf")
+            if t1 <= lo or t0 > hi:
+                continue
+            notes = [v for t, v in mine if t0 - 1e-6 <= t < t1 - 1e-6 and not any(a <= t < b for a, b, _, _ in ramps)]
+            if len(notes) >= 2:
+                regions.append((t0, perform._level(hand, t0 + 1e-6), sum(notes) / len(notes)))
+        for (t0, w0, m0), (t1, w1, m1) in zip(regions, regions[1:]):
+            want, got = w1 - w0, m1 - m0
+            if abs(want) < 1:
+                continue
+            if got * (1 if want > 0 else -1) >= max(CLEAR_CONTRAST, SHARE * abs(want)):
+                verdict, ok = "a clear difference", True
+            elif abs(got) < CLEAR_CONTRAST / 2:
+                verdict, ok = "no difference to hear", False
+            elif got * want < 0:
+                verdict, ok = "the other way round", False
+            else:
+                verdict, ok = "only a small difference", False
+            good, work = good + ok, work + (not ok)
+            levels.append(f"{hand} hand: {_level_name(w0)} from {at(t0)}, then {_level_name(w1)} from {at(t1)}: your strokes about "
+                          f"{m0:.0f}, then {m1:.0f}, {verdict}")
+    if not shapes and not levels:
+        return None
+    out: dict = {"how": "the strength of your strokes against the marks, compared within your own playing (what a stroke gives "
+                        "depends on the keyboard's touch settings, so not against fixed values)"}
+    if shapes:
+        out["crescendo_diminuendo"] = shapes
+    if levels:
+        out["levels"] = levels
+    out["summary"] = f"{good} of {good + work} as marked" + ("" if not work else ": the others are where to work")
+    return out

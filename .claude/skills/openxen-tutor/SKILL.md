@@ -637,6 +637,16 @@ with set_lights and listen in a loop to follow a rhythm.
   string, so the lights keep exactly to it; otherwise `speed` or `tempo_bpm`. While it plays:
   action "tempo" (slower for practice; `over_beats` for a gradual change), "pause", "resume",
   "jump" to a bar or section, "colors" to recolour, "status" to know where it is.
+- **Did they play it?** Let the player play along while the keys show (or a hand sounds), then
+  action "check" (also after it ended): right, missing, wrong and extra notes, early or late
+  by bar against the moments the score showed each note, and the dynamics against the marks
+  (did the crescendo grow, was f louder than p), judged within the player's own strokes. Say
+  the notes first, then the time, then the loudness; one or two things, then what next
+  (slower with action tempo, a section again with jump). Calibrate once (rhythm action
+  calibrate) so that early and late mean something.
+- **Pressure**: an event's "pressure" ("light", "full", "hold", "swell", "fade", "wave") is how
+  the key is pressed after the stroke while it sounds; use it to demonstrate a swell or a
+  pulse on held notes (with sound), and say that it is the pressure, not the stroke.
 - **Keep it**: action "save" with a name keeps a score between sessions; "list" shows them;
   play it with id "mine/<name>", and let the player play it IN TIME with `play_along` on the
   same id to hear how they did.

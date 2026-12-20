@@ -413,7 +413,8 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
                    output: str | dict | None = None, keys: str = "exact", speed: float = 1.0, tempo_bpm: float | None = None,
                    follow: str | None = None, over_beats: float = 0, lead_beats: float = 0, repeat: int = 1,
                    nearest: bool = False, octave: int | None = None, colors: dict | str | None = None,
-                   voice_colors: dict | None = None, bar: int | None = None, pressure: str | dict | list | None = None) -> str:
+                   voice_colors: dict | None = None, bar: int | None = None, pressure: str | dict | list | None = None,
+                   level: str = "beginner") -> str:
         """Play a score on the keyboard by itself, on one clock: every note at its time and with
         its own length and loudness. WHAT: `id` of a library composition (library search
         tradition=composition), or `score` (your own, below), or `name` / id "mine/<name>" (one
@@ -432,7 +433,12 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         through, 0 = round and round until stopped. It returns at once; then, while it plays:
         "status" (where: section, bar, beat; the tempo), "tempo" (speed or tempo_bpm; over_beats
         for a gradual change), "pause", "resume", "jump" (bar or section), "colors" (colors or
-        voice_colors: recolours at once), "stop" (the stop tool too). Saved scores: "save"
+        voice_colors: recolours at once), "stop" (the stop tool too). "check" (also after it
+        ended): how the player played along, against the moments the score showed or sounded
+        each note, in its latest pass they played in: right, missing, wrong and extra notes,
+        early or late by bar (their measured offset taken away), held notes, chords, rushing,
+        and the dynamics against the marks (did the crescendo grow, p against f); `level`
+        beginner, intermediate or advanced. The player's part is the voices shown as keys. Saved scores: "save"
         (name + score; kept between sessions), "list", "show" (name), "delete" (name).
         YOUR OWN SCORE: {"title", "tempo_bpm", "meter": "4/4", "voices": {"rh": {"output":
         "keys", "color": "orange"}, "lh": {...}}, "sections": {"A": {"rh": [events], "lh":
@@ -453,7 +459,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         library piece, nearest=true plays it on the nearest notes (say it is an approximation);
         it is moved by octaves to fit the keyboard (`octave` forces the shift)."""
         return guard(tutor.play_score, action, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm,
-                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar, pressure)
+                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar, pressure, level)
 
     @server.tool()
     async def play_along(ctx: Context, id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both",
@@ -477,7 +483,8 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         where), `timing` (how many notes per band, as in rhythm), `sits` (early, late or on it
         against the click) or `evenness` (follow), `tempo_played` (rushing, dragging, bars
         that ran away, the tempo against the target), `by_bar` (per bar and hand: early, late,
-        on it), `hands` (together or not), `rhythms` (figures played out of proportion, such
+        on it), `dynamics` (where the score has marks: did a crescendo grow, p against f, judged within
+        the player's own strokes), `hands` (together or not), `rhythms` (figures played out of proportion, such
         as a dotted rhythm played even), `chords`, `held`, `stops`, `ornaments` (grace notes
         and trills are never judged for time) and `practise_next`. Early and late are measured
         after taking the player's offset away (rhythm action calibrate, once). Teach the notes

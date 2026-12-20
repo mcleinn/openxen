@@ -60,6 +60,7 @@ class Note:
     absorb: frozenset = frozenset()     # the notes of the trill it belongs to
     played: float | None = None         # when it was struck
     let_go: float | None = None
+    velocity: int | None = None         # how hard it was struck (the stroke's strength, 1-127)
 
 
 @dataclass
@@ -96,6 +97,7 @@ class Played:
     t: float
     pitch: int
     off: float | None = None
+    velocity: int | None = None
 
 
 @dataclass
@@ -215,7 +217,7 @@ def align(groups: list[Group], played: list[Played], due: list[float] | None = N
     they came before or in, whether a trill there absorbs them)."""
     for g in groups:
         for n in g.notes:
-            n.played = n.let_go = None
+            n.played = n.let_go = n.velocity = None
     count_g, count_p = len(groups), len(played)
     inf = float("inf")
     cost = [[inf] * (count_p + 1) for _ in range(count_g + 1)]
@@ -273,7 +275,7 @@ def align(groups: list[Group], played: list[Played], due: list[float] | None = N
             for p in played[pj:j]:
                 n = open_notes.pop(p.pitch, None)
                 if n is not None:
-                    n.played, n.let_go = p.t, p.off
+                    n.played, n.let_go, n.velocity = p.t, p.off, p.velocity
                 else:
                     extras.append((p, pi, p.pitch in soaks[pi]))
         i, j = pi, pj
@@ -875,7 +877,7 @@ def run(tutor, id: str | None, from_bar: int, to_bar: int | None, part: str, mod
                 if ev is False:
                     continue
                 if ev.on:
-                    down[ev.key] = Played(ev.t, ev.pitch)
+                    down[ev.key] = Played(ev.t, ev.pitch, velocity=ev.velocity)
                     presses.append(down[ev.key])
                 elif ev.key in down:
                     down.pop(ev.key).off = ev.t
@@ -920,7 +922,7 @@ def run(tutor, id: str | None, from_bar: int, to_bar: int | None, part: str, mod
                     if ev.key in down:
                         down.pop(ev.key).off = ev.t
                     continue
-                down[ev.key] = Played(ev.t, ev.pitch)
+                down[ev.key] = Played(ev.t, ev.pitch, velocity=ev.velocity)
                 presses.append(down[ev.key])
                 i = follower.feed(ev.pitch)
                 reached = follower.at
@@ -957,10 +959,10 @@ def run(tutor, id: str | None, from_bar: int, to_bar: int | None, part: str, mod
     quarter = 60.0 / rows[0].bpm
     if mode == "click":
         base = origin + offset
-        played = [Played(p.t - base, p.pitch, None if p.off is None else p.off - base) for p in presses if p.t - base > -min(quarter, 0.5)]
+        played = [Played(p.t - base, p.pitch, None if p.off is None else p.off - base, p.velocity) for p in presses if p.t - base > -min(quarter, 0.5)]
     else:
         base = presses[0].t if presses else 0.0
-        played = [Played(p.t - base, p.pitch, None if p.off is None else p.off - base) for p in presses]
+        played = [Played(p.t - base, p.pitch, None if p.off is None else p.off - base, p.velocity) for p in presses]
         if outcome != "finished" and reached >= 0:      # what the player did not get to is not missing
             last_bar = groups[reached].bar
             groups = [g for g in groups if g.bar <= last_bar]
@@ -986,6 +988,11 @@ def run(tutor, id: str | None, from_bar: int, to_bar: int | None, part: str, mod
             faster = f"faster (speed {min(2.0, round(speed + 0.15, 2)):g})" if speed < 1 else "at this tempo with fewer clicks to lean on (click=false)"
         result["practise_next"] = advice(facts, mode, slower, faster, calibrated)
     out = {**told, "outcome": outcome, **result}
+    from . import expression
+    dyn = expression.judge_dynamics(piece, [(n.bar, n.beat, n.hand, n.velocity) for g in groups for n in g.notes
+                                            if n.kind == "note" and n.played is not None])
+    if dyn:
+        out["dynamics"] = dyn
     next_bar = cut if cut and outcome == "finished" else rows[-1].n if outcome not in ("finished", "nothing played") else None
     if next_bar:
         out["continue_with"] = (f"play_along with from_bar={next_bar}" + (f" and to_bar={to_bar}" if to_bar > next_bar else "")

@@ -4,6 +4,7 @@ master clock that is changed while it runs."""
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -296,3 +297,72 @@ def test_a_note_is_pressed_after_its_stroke_as_the_score_says(setup):
     assert fake.replayed == []
     with pytest.raises(TutorError, match="pressure must be one of"):
         t.play_score(score={"rh": [{"note": "C4", "pressure": "squeeze"}]})
+
+
+# --- the player against the score ---
+
+from tutor import expression  # noqa: E402
+
+SWELL = {"tempo_bpm": 120, "rh": [{"note": n, "beats": 1, **extra} for n, extra in [
+    ("C4", {"dynamic": "p"}), ("D4", {}), ("E4", {}), ("F4", {"hairpin": "crescendo"}), ("G4", {}), ("A4", {}), ("B4", {}),
+    ("C5", {"dynamic": "f"}), ("B4", {}), ("A4", {}), ("G4", {})]]}
+
+
+def test_dynamics_are_judged_within_the_players_own_strokes():
+    piece = S.compile_score(SWELL, T31, rgb_of)
+    beats = [(b["n"], beat, "upper") for b in piece["score"] for beat, _, _ in b["staves"]["upper"]]
+    as_marked = [40, 42, 41, 45, 55, 65, 75, 95, 96, 94, 95]      # soft, growing, loud: much softer than the marks' values
+    out = expression.judge_dynamics(piece, [(n, beat, staff, v) for (n, beat, staff), v in zip(beats, as_marked)])
+    assert "grew as written" in out["crescendo_diminuendo"][0] and "a clear difference" in out["levels"][0]
+    assert out["summary"] == "2 of 2 as marked"
+    flat = expression.judge_dynamics(piece, [(n, beat, staff, 70) for n, beat, staff in beats])
+    assert "stayed about level" in flat["crescendo_diminuendo"][0] and "no difference to hear" in flat["levels"][0]
+    assert flat["summary"].startswith("0 of 2")
+    assert expression.judge_dynamics(S.compile_score({"rh": [{"note": "C4"}, {"note": "D4"}, {"note": "E4"}]}, T31, rgb_of),
+                                     [(1, 0.0, "upper", 50)]) is None          # no marks: nothing to say
+
+
+class Along(threading.Thread):
+    """Plays along with a running score: each of its notes, `late` seconds after the score shows
+    it, with velocity from `strength(i)`; `skip`: note numbers left out."""
+
+    def __init__(self, t, fake, late=0.0, strength=lambda i: 80, skip=()):
+        super().__init__(daemon=True)
+        self.t, self.fake, self.late, self.strength, self.skip = t, fake, late, strength, set(skip)
+
+    def run(self):
+        run = self.t._playing[0]
+        for i, it in enumerate(run.plan.items):
+            when = run.clock.wall(it.t) + self.late
+            time.sleep(max(0.0, when - time.monotonic()))
+            if i in self.skip:
+                continue
+            k = it.sound_key
+            self.fake.press(k.board, k.key, self.strength(i))
+            time.sleep(min(0.2, it.dur * 0.7))
+            self.fake.release(k.board, k.key)
+
+
+
+
+def test_check_compares_the_player_with_the_running_score(setup):
+    t, fake, log = setup
+    t.player.offset_ms = 0.0                                            # as calibrated
+    t.play_score(score=SWELL, output="keys")
+    Along(t, fake, late=0.01, strength=lambda i: [40, 42, 41, 45, 55, 65, 75, 95, 96, 94, 95][i], skip={9}).start()
+    wait_end(t)
+    time.sleep(0.5)
+    out = t.play_score("check")
+    assert out["checked"] == "pass 1, bars 1-3"
+    assert out["notes"]["written"] == 11 and out["notes"]["right"] == 10 and out["notes"]["missing"] == 1
+    assert any("missing" in w for w in out["notes"]["where"])
+    assert "timing" in out and out["dynamics"]["summary"] == "2 of 2 as marked"
+    # late against the score: said so
+    t.play_score(score=SWELL, output="keys")
+    Along(t, fake, late=0.18, strength=lambda i: 70).start()
+    wait_end(t)
+    time.sleep(0.5)
+    late = t.play_score("check")
+    assert late["notes"]["right"] == 11 and late["sits"].startswith("late by about") and late["by_bar"]["2"].startswith("late")
+    assert "click" not in str(late) and late["tempo_played"] == "kept the score's tempo"
+    assert late["dynamics"]["summary"].startswith("0 of 2")
