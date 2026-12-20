@@ -413,7 +413,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
                    output: str | dict | None = None, keys: str = "exact", speed: float = 1.0, tempo_bpm: float | None = None,
                    follow: str | None = None, over_beats: float = 0, lead_beats: float = 0, repeat: int = 1,
                    nearest: bool = False, octave: int | None = None, colors: dict | str | None = None,
-                   voice_colors: dict | None = None, bar: int | None = None) -> str:
+                   voice_colors: dict | None = None, bar: int | None = None, pressure: str | dict | list | None = None) -> str:
         """Play a score on the keyboard by itself, on one clock: every note at its time and with
         its own length and loudness. WHAT: `id` of a library composition (library search
         tradition=composition), or `score` (your own, below), or `name` / id "mine/<name>" (one
@@ -441,7 +441,10 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         "beats" (its length in beats: 1, 0.5, "1/3" ...), optional "at" (where it starts in the
         section, in beats; for syncopation and voices that start late), "lasts" (sounds or shows
         shorter or longer than its beats), "tie" (joins the same notes before), "color",
-        "velocity" (1-127), and marks: "dynamic" (ppp..fff, sf), "hairpin" ("crescendo" or
+        "velocity" (1-127), "pressure" (how the key is pressed after the stroke, while it
+        sounds: "light", "full", "hold", "swell", "fade", "wave", or {"shape", "depth": 0..1,
+        "rate": waves per beat}, or points [[beat after the stroke, 0..127], ...]; `pressure`
+        on the call gives every note without its own one), and marks: "dynamic" (ppp..fff, sf), "hairpin" ("crescendo" or
         "diminuendo": to the next event of that voice with a dynamic), "articulation" (accent,
         staccato, tenuto ...), "fermata": true, "tempo" ("ritardando", "accelerando", with
         "until": beats). The result names what it played and how; a score is checked before it
@@ -450,7 +453,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         library piece, nearest=true plays it on the nearest notes (say it is an approximation);
         it is moved by octaves to fit the keyboard (`octave` forces the shift)."""
         return guard(tutor.play_score, action, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm,
-                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar)
+                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar, pressure)
 
     @server.tool()
     async def play_along(ctx: Context, id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both",

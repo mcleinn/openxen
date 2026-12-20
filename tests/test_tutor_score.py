@@ -246,3 +246,53 @@ def test_one_owner_of_the_lights_at_a_time(setup):
     t.set_lights(clear="all")
     t.play_score(score={"tempo_bpm": 60, "rh": [{"note": "C4", "beats": 8}]}, output="sound")
     t.demo([{"note": "E4", "beats": 1}], tempo_bpm=240)
+
+
+# --- pressure after the stroke ---
+
+def test_pressure_shapes():
+    assert S.pressure_points("swell", 2) == [(0.0, 0), (1.0, 114)]
+    assert S.pressure_points({"shape": "light", "depth": 0.5}, 1) == [(0.0, 0), (0.1, 64), (1.0, 64)]
+    assert S.pressure_points("hold", 1) == [(0.0, 89), (1.0, 89)]
+    wave = S.pressure_points({"shape": "wave", "rate": 2}, 1)        # two waves in one beat
+    values = [v for _, v in wave]
+    assert values[0] == 0 and max(values) == 102 and values[len(values) // 4] == 102 and values[len(values) // 2] == 0
+    own = S.pressure_points([[0.5, 100], [1, 20]], 2)                # beats after the stroke, of a two-beat note
+    assert own == [(0.0, 100), (0.25, 100), (0.5, 20), (1.0, 20)]
+    assert S.pressure_at([(0.0, 0), (1.0, 100)], 0.25) == 25
+    for bad, words in [("squeeze", "must be one of"), ({"shape": "full", "depth": 2}, "depth"),
+                       ({"shape": "wave", "rate": 20}, "rate"), ([[0, 200]], "0..127"), ([1, 2], "points")]:
+        with pytest.raises(S.ScoreError, match=words):
+            S.pressure_points(bad, 1)
+
+
+def sent_pressure(fake, address):
+    return [p["value"] for batch in fake.replayed for p in batch.get("pressure", []) if (p["board"], p["key"]) == address]
+
+
+def test_a_note_is_pressed_after_its_stroke_as_the_score_says(setup):
+    t, fake, log = setup
+    t.play_score(score={"tempo_bpm": 120, "rh": [{"note": "C4", "beats": 2, "pressure": "swell"},
+                                                  {"note": "E4", "beats": 2, "pressure": {"shape": "wave", "rate": 1}},
+                                                  {"note": "G4", "beats": 1}]}, output="sound")
+    wait_end(t)
+    struck = [a for _, on, _ in log.notes for a, _, _ in on]
+    c4, e4, g4 = struck
+    swell = sent_pressure(fake, c4)
+    assert len(swell) >= 10 and swell == sorted(swell) and swell[-1] >= 100      # pressed more and more
+    wave = sent_pressure(fake, e4)
+    top = wave.index(max(wave))
+    assert max(wave) >= 95 and 0 < top < len(wave) - 1 and wave[-1] < max(wave) - 40 and wave[0] < 30     # up and down twice
+    assert sent_pressure(fake, g4) == []                                          # no shape: no pressure
+    # the call's own shape for every note without one; as key presses only nothing is pressed
+    fake.replayed.clear()
+    out = t.play_score(score={"tempo_bpm": 240, "rh": [{"note": "C4", "beats": 2}]}, output="sound", pressure="full")
+    assert "pressure" in out
+    wait_end(t)
+    assert max(sent_pressure(fake, c4)) == 127
+    fake.replayed.clear()
+    t.play_score(score={"tempo_bpm": 240, "rh": [{"note": "C4", "beats": 2, "pressure": "full"}]}, output="keys")
+    wait_end(t)
+    assert fake.replayed == []
+    with pytest.raises(TutorError, match="pressure must be one of"):
+        t.play_score(score={"rh": [{"note": "C4", "pressure": "squeeze"}]})

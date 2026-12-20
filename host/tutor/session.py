@@ -3170,7 +3170,7 @@ class Tutor:
                    output: str | dict | None = None, keys: str = "exact", speed: float = 1.0, tempo_bpm: float | None = None,
                    follow: str | None = None, over_beats: float = 0.0, lead_beats: float = 0.0, repeat: int = 1,
                    nearest: bool = False, octave: int | None = None, colors: dict | None = None,
-                   voice_colors: dict | None = None, bar: int | None = None) -> dict:
+                   voice_colors: dict | None = None, bar: int | None = None, pressure=None) -> dict:
         """Play a score on one master clock: a library composition (`id`), a score the teacher
         writes (`score`, see score.py) or saved (`name`), sounded, shown as key presses, or both.
         start | stop | status | tempo | pause | resume | jump | colors | save | list | show | delete."""
@@ -3210,7 +3210,7 @@ class Tutor:
                 raise TutorError(f"nothing is playing to {action}; start a score first")
             return self._score_control(run, action, speed, tempo_bpm, over_beats, bar, section, colors, voice_colors)
         return self._score_start(id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
-                                 lead_beats, repeat, nearest, octave, colors, voice_colors)
+                                 lead_beats, repeat, nearest, octave, colors, voice_colors, pressure)
 
     def _score_where(self, run) -> dict:
         info = run.info
@@ -3284,7 +3284,7 @@ class Tutor:
         return ", ".join(parts) + (" (a note's own colour in the score comes first)" if info.get("own_colours") else "")
 
     def _score_start(self, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
-                     lead_beats, repeat, nearest, octave, colors, voice_colors) -> dict:
+                     lead_beats, repeat, nearest, octave, colors, voice_colors, pressure=None) -> dict:
         self._need_player("play_score")
         if score is not None:
             try:
@@ -3350,7 +3350,12 @@ class Tutor:
 
         every = [here(s) for b in bars for events in b["staves"].values() for _, _, steps in events for s in steps]
         shift = self._fit_shift(every)[0] if octave is None else int(octave) * t.edo
-        planned = score_mod.plan(piece, kb, from_bar, to_bar, part, here, shift, keys, outputs)
+        try:
+            if pressure is not None:
+                score_mod.pressure_points(pressure, 1.0)        # checked before anything plays
+            planned = score_mod.plan(piece, kb, from_bar, to_bar, part, here, shift, keys, outputs, pressure)
+        except score_mod.ScoreError as e:
+            raise TutorError(str(e)) from None
         if not planned.items:
             raise TutorError("there is nothing to play in these bars for this part")
         base_bpm = planned.bars[0][2]
@@ -3397,6 +3402,9 @@ class Tutor:
         def notes(on, off):
             self.client.notes(on=on, off=off)
 
+        def press(values):
+            self.client.replay({"pressure": [{"board": b, "key": k, "value": v} for (b, k), v in values]})
+
         def ended(r):
             if self._lights_owner == "score" and shows:
                 self._give_back_lights()
@@ -3409,7 +3417,7 @@ class Tutor:
             self.lights.hold(True)
         lead = max(0.0, float(lead_beats or 0)) * 60.0 / base_bpm * beat_q
         clock = score_mod.Clock(rate, start)
-        run = score_mod.Run(planned, clock, outputs, colour_of, show, notes, lead, repeat, on_end=ended)
+        run = score_mod.Run(planned, clock, outputs, colour_of, show, notes, lead, repeat, on_end=ended, press=press)
         run.info = info
         told = {"piece": piece["title"], "bars": f"{from_bar}-{to_bar}" if to_bar > from_bar else str(from_bar), "part": part,
                 "seconds": round(planned.length / rate, 1), "notes": len(planned.items),
@@ -3426,6 +3434,10 @@ class Tutor:
         if shift:
             told["moved"] = f"the whole piece {self._shift_words(shift)} to fit the keyboard"
         told.update(planned.told)
+        shaped = sum(1 for it in planned.items if it.pressure and outputs.get(it.staff) in ("sound", "both"))
+        if shaped:
+            told["pressure"] = (f"{shaped} notes with a pressure shape after the stroke (aftertouch): what it does to the sound "
+                                "depends on the piano's settings (studio: pressAmp for loudness, the swell for brightness)")
         if written:
             told["approximated"] = f"written for {piece['tuning']} notes per octave, played on the nearest notes of {t.edo}"
         if piece.get("checked"):
