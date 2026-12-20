@@ -741,7 +741,7 @@ def run(tutor, id: str | None, from_bar: int, to_bar: int | None, part: str, mod
     if not 0.1 <= speed <= 2:
         raise TutorError("speed must be between 0.1 (a tenth of the tempo) and 2")
     tutor._need_player("play_along")
-    piece = tutor.music.piece(id) if id else None
+    piece = tutor._piece(id) if id else None          # the library's, or a saved score (mine/...)
     if piece is None:
         raise TutorError("give the id of a piece (library search tradition=composition lists them)")
     if not piece.get("score"):

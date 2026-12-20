@@ -33,6 +33,7 @@ from . import harmony as harmony_model
 from . import percussion
 from . import drills
 from . import playalong
+from . import score as score_mod
 from . import trills
 from . import voiceleading as voice_leading
 from . import xen_progressions as xen_model
@@ -223,6 +224,9 @@ class Tutor:
         # while a demo, exercise or improvisation lights the keys itself: which, and the teacher's
         # lights that come back when it ends (set_lights meanwhile changes these)
         self._lights_owner: str | None = None
+        # scores the teacher saved (play_score save), next to the player's file; in memory without one
+        self.scores = score_mod.Store(Path(self.player.path).parent / "scores" if getattr(self.player, "path", None) else None)
+        self._drone_clock: tuple[float, float, int] | None = None      # when the drone started, seconds per string, strings
         self._lights_after: dict[str, tuple[tuple[int, int], Rgb]] = {}
         self.hand_model = self.player.hand()    # an average hand until the player's is measured
         self._click_by_midi = True              # until xentool turns out not to know /api/midi
@@ -232,7 +236,7 @@ class Tutor:
         self.layouts_dir = Path(__file__).resolve().parents[2] / "build" / "layouts"     # the layout files the keyboard can be switched to
         self._layouts: dict | None = None
         self._drone: tuple[threading.Thread, threading.Event, dict] | None = None    # a sounding drone: thread, its stop, what it plays
-        self._playing: tuple[threading.Thread, threading.Event, dict] | None = None  # a piece being played: thread, its stop, what it plays
+        self._playing: tuple | None = None  # a piece being played: thread, its stop, what it plays
         self._keyboard: Keyboard | None = None
         self._kb_lock = threading.Lock()
         self._activity = threading.Lock()   # one demo / listen / exercise at a time
@@ -256,7 +260,7 @@ class Tutor:
             self._keyboard = None
         self._layouts = None            # the connected modules may have changed
         if self._playing:               # so do the keys of a piece being played
-            self._playing[1].set()
+            self._playing[0].stop()
         if self._drone and self._drone[1] is not None:   # a drone on keys: they belong to the keyboard
             self._drone[1].set()                         # that is gone (the tanpura's needs none)
 
@@ -3064,6 +3068,9 @@ class Tutor:
     def _own_lights(self, who: str) -> None:
         """A demo, exercise or improvisation starts lighting the keys itself: the teacher's lights
         are kept aside (set_lights changes them meanwhile) and come back at its end."""
+        if self._lights_owner == "score":
+            self._activity.release()        # every caller has just taken it
+            raise TutorError("a score is playing and lights the keys (play_score); stop it first, or play it with output sound")
         self._lights_after = dict(self.lights.lit)
         self._lights_owner = who
         self.lights.hold(True)          # no flash of the layout colours between its steps
@@ -3117,42 +3124,10 @@ class Tutor:
         playing, self._playing = self._playing, None
         if not playing:
             return False
-        playing[1].set()
+        playing[0].stop()
         if playing[0] is not threading.current_thread():
             playing[0].join(timeout=2.0)
         return True
-
-    def _play_run(self, moments: list[tuple[float, list]], lights: bool, stop: threading.Event) -> None:
-        """Strike each moment at its time, counted from one start: no step waits on the one before,
-        so a slow call does not make the rest late. Every note is sent with its own length."""
-        start = time.perf_counter()
-        sounding: set = set()
-        try:
-            for at, notes in moments:
-                if stop.wait(max(0.0, start + at - time.perf_counter())):
-                    break
-                try:
-                    self.client.notes(on=[(addr, velocity, ms) for addr, velocity, ms in notes])
-                    sounding.update(addr for addr, _, _ in notes)
-                    if lights:
-                        self.client.overlay(set={addr: (255, 255, 255) for addr, _, _ in notes}, clear="all", dim_base=0.15)
-                except Exception:           # a keyboard that is away for a moment must not end the piece
-                    pass
-            else:
-                stop.wait(max((ms for _, notes in moments[-1:] for _, _, ms in notes), default=0) / 1000.0)
-        finally:
-            if stop.is_set():
-                try:
-                    self.client.notes(off=list(sounding))
-                except Exception:
-                    pass
-            if lights:
-                try:
-                    self.client.overlay(clear="all", dim_base=1.0)
-                except Exception:
-                    pass
-            if self._playing and self._playing[0] is threading.current_thread():
-                self._playing = None
 
     def _whole_section(self, piece: dict, section) -> tuple[int, int]:
         """First and last bar of a section of the piece's outline, for play_piece and play_along."""
@@ -3165,29 +3140,177 @@ class Tutor:
             raise TutorError(str(e)) from None
         return first, last
 
+    def _piece(self, id: str | None) -> dict | None:
+        """A piece by id: the library's, or a score the teacher saved ("mine/<name>")."""
+        if not id:
+            return None
+        if id.startswith("mine/"):
+            entry = self.scores.get(id)
+            if entry is None:
+                return None
+            try:
+                piece = score_mod.compile_score(entry["score"], self.keyboard.tuning, self._rgb)
+            except score_mod.ScoreError as e:
+                raise TutorError(f"the saved score {id} does not fit this tuning: {e}") from None
+            piece["id"] = id
+            return piece
+        return self.music.piece(id)
+
     def play_piece(self, action: str = "start", id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both",
                    speed: float = 1.0, tempo_bpm: float | None = None, nearest: bool = False, lights: bool = False,
                    octave: int | None = None, section: str | int | None = None) -> dict:
-        """Play a composition of the library from one bar to another as it is written: every note at
-        its time and with its own length, at the piece's tempo or a share of it. start | stop | status."""
-        action = action.strip().lower()
+        """The library piece as written, sounded (with `lights`: and shown). Now play_score."""
+        return self.play_score(action, id=id, from_bar=from_bar, to_bar=to_bar, part=part, speed=speed, tempo_bpm=tempo_bpm,
+                               nearest=nearest, output="both" if lights else "sound", octave=octave, section=section)
+
+    PLAY_ACTIONS = ("start", "stop", "status", "tempo", "pause", "resume", "jump", "colors", "save", "list", "show", "delete")
+
+    def play_score(self, action: str = "start", id: str | None = None, score: dict | None = None, name: str | None = None,
+                   from_bar: int = 1, to_bar: int | None = None, section: str | int | None = None, part: str = "both",
+                   output: str | dict | None = None, keys: str = "exact", speed: float = 1.0, tempo_bpm: float | None = None,
+                   follow: str | None = None, over_beats: float = 0.0, lead_beats: float = 0.0, repeat: int = 1,
+                   nearest: bool = False, octave: int | None = None, colors: dict | None = None,
+                   voice_colors: dict | None = None, bar: int | None = None) -> dict:
+        """Play a score on one master clock: a library composition (`id`), a score the teacher
+        writes (`score`, see score.py) or saved (`name`), sounded, shown as key presses, or both.
+        start | stop | status | tempo | pause | resume | jump | colors | save | list | show | delete."""
+        action = (action or "start").strip().lower()
+        if action not in self.PLAY_ACTIONS:
+            raise TutorError(f"action must be one of: {', '.join(self.PLAY_ACTIONS)}")
+        run = self._playing[0] if self._playing and self._playing[0].is_alive() else None
         if action == "stop":
             return {"playing": "stopped" if self._play_end() else "nothing was playing"}
-        alive = self._playing if self._playing and self._playing[0].is_alive() else None
         if action == "status":
-            return {"playing": "yes", **alive[2]} if alive else {"playing": "no"}
-        if action != "start":
-            raise TutorError("action must be one of: start, stop, status")
-        self._need_player("play_piece")
-        if not id:
-            raise TutorError("give the id of a piece (library search tradition=composition lists them)")
-        piece = self.music.piece(id)
-        if piece is None:
-            raise TutorError(f"there is no piece '{id}' in the library; ids come from library search")
+            if not run:
+                return {"playing": "no"}
+            return {"playing": "yes", **self._playing[2], **self._score_where(run)}
+        if action == "save":
+            if not name or not score:
+                raise TutorError("save needs a name and the score")
+            try:
+                score_mod.compile_score(score, self.keyboard.tuning, self._rgb)
+                key = self.scores.save(name, score, self.keyboard.tuning.edo)
+            except score_mod.ScoreError as e:
+                raise TutorError(str(e)) from None
+            return {"saved": f"mine/{key}", "how": f"play_score with id \"mine/{key}\" plays it; play_along takes that id too"}
+        if action == "list":
+            return {"scores": [{"id": f"mine/{e['key']}", "name": e["name"], "title": (e.get("score") or {}).get("title"),
+                                "saved": e.get("saved"), "written_in": f"{e.get('edo')} notes per octave"} for e in self.scores.all()]}
+        if action in ("show", "delete"):
+            if not (name or id):
+                raise TutorError(f"{action} needs the name (or id mine/...) of a saved score")
+            if action == "delete":
+                return {"deleted": self.scores.delete(name or id)}
+            entry = self.scores.get(name or id)
+            if entry is None:
+                raise TutorError(f"there is no saved score '{name or id}'; play_score action list shows them")
+            return {"name": entry["name"], "saved": entry.get("saved"), "score": entry["score"]}
+        if action in ("tempo", "pause", "resume", "jump", "colors"):
+            if not run:
+                raise TutorError(f"nothing is playing to {action}; start a score first")
+            return self._score_control(run, action, speed, tempo_bpm, over_beats, bar, section, colors, voice_colors)
+        return self._score_start(id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
+                                 lead_beats, repeat, nearest, octave, colors, voice_colors)
+
+    def _score_where(self, run) -> dict:
+        info = run.info
+        out = {"at": run.where(), "tempo": f"{info['base_bpm'] * run.clock.rate / info['beat_q']:.0f} beats per minute"
+               + (f" ({run.clock.rate:.2g} of the score's tempo)" if abs(run.clock.rate - 1) > 1e-3 else "")}
+        if run.clock.paused_at is not None:
+            out["paused"] = True
+        if run.clock.ramp:
+            out["tempo_changing"] = True
+        if run.error:
+            out["error"] = run.error
+        return out
+
+    def _score_control(self, run, action: str, speed: float, tempo_bpm: float | None, over_beats: float, bar: int | None,
+                       section, colors, voice_colors) -> dict:
+        info = run.info
+        if action == "tempo":
+            if info.get("follow"):
+                raise TutorError("this score follows the drone: change the drone's pace_s, or start the score again without follow")
+            rate = (float(tempo_bpm) * info["beat_q"] / info["base_bpm"]) if tempo_bpm else float(speed)
+            if not 10 <= info["base_bpm"] * rate <= 400:
+                raise TutorError("that tempo is out of reach: keep it between 10 and 400 quarter notes per minute")
+            over = max(0.0, float(over_beats or 0)) * 60.0 / info["base_bpm"] * info["beat_q"]
+
+            def change(clock, now):
+                if over > 0:
+                    pos = clock.position(now)
+                    clock.ramp = (pos, pos + over, clock.rate, rate)
+                else:
+                    clock.ramp = None
+                    clock.set_rate(rate, now)
+            run.control(change)
+        elif action == "pause":
+            run.control(lambda clock, now: clock.pause(now))
+        elif action == "resume":
+            run.control(lambda clock, now: clock.resume(now, 0.2), jumped=True)
+        elif action == "jump":
+            target = None
+            if section is not None:
+                found = next((r for r in run.plan.sections if str(r[0]).lower() == str(section).strip().lower()), None)
+                if found is None and str(section).strip().isdigit() and 1 <= int(section) <= len(run.plan.sections):
+                    found = run.plan.sections[int(section) - 1]
+                if found is None:
+                    raise TutorError(f"there is no section '{section}'" + (
+                        f"; sections: {', '.join(r[0] for r in run.plan.sections)}" if run.plan.sections else ""))
+                bar = found[1]
+            if bar is None:
+                raise TutorError("jump needs bar or section")
+            target = next((start for n, start, _ in run.plan.bars if n == int(bar)), None)
+            if target is None:
+                raise TutorError(f"bar {bar} is not among the bars playing ({run.plan.bars[0][0]}-{run.plan.bars[-1][0]})")
+
+            def go(clock, now):
+                here_pass = int(clock.position(now) // run.plan.length) if run.plan.length > 0 else 0
+                clock.jump(here_pass * run.plan.length + target, now)
+            run.control(go, jumped=True)
+        else:   # colors
+            if colors is not None:
+                info["rules"] = self._rules_with(colors) if colors != "reset" else {}
+            for v, c in (voice_colors or {}).items():
+                staff = score_mod.VOICE_NAMES.get(str(v).strip().lower())
+                if not staff:
+                    raise TutorError(f"voice_colors: '{v}' is not a voice (rh or lh)")
+                info["voice_rgb"][staff] = self._rgb(c)
+            run.control(lambda clock, now: None, relight=True)
+        return {"playing": "yes", **self._score_where(run), "colours": self._score_colours_told(run.info)}
+
+    def _score_colours_told(self, info: dict) -> str:
+        parts = [f"{'right hand' if s == 'upper' else 'left hand'} {colour_name(rgb)}" for s, rgb in info["voice_rgb"].items()]
+        parts += [f"{n} {colour_name(rgb)}" for n, rgb in info["rules"].items() if n not in COLOUR_RULE_ROLES]
+        return ", ".join(parts) + (" (a note's own colour in the score comes first)" if info.get("own_colours") else "")
+
+    def _score_start(self, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
+                     lead_beats, repeat, nearest, octave, colors, voice_colors) -> dict:
+        self._need_player("play_score")
+        if score is not None:
+            try:
+                piece = score_mod.compile_score(score, self.keyboard.tuning, self._rgb)
+            except score_mod.ScoreError as e:
+                raise TutorError(str(e)) from None
+            piece["id"] = "score"
+        else:
+            pid = id or (f"mine/{score_mod.slug(name)}" if name else None)
+            if not pid:
+                raise TutorError("give id (a library composition, or mine/<name>), name (a saved score) or score (your own)")
+            piece = self._piece(pid)
+            if piece is None:
+                raise TutorError(f"there is no piece '{pid}': ids come from library search tradition=composition, "
+                                 "saved scores from play_score action list")
         if not piece.get("score"):
-            raise TutorError("play_piece plays compositions in two staves (tradition composition); for other pieces pass their phrases to demo")
+            raise TutorError("play_score plays compositions in two staves (tradition composition) and scores; for other pieces pass "
+                             "their phrases to demo")
         if section is not None:
-            from_bar, to_bar = self._whole_section(piece, section)
+            if piece.get("form_sections"):
+                found = next((r for r in piece["form_sections"] if str(r[0]).lower() == str(section).strip().lower()), None)
+                if found is None:
+                    raise TutorError(f"there is no section '{section}'; sections: {', '.join(r[0] for r in piece['form_sections'])}")
+                from_bar, to_bar = found[1], found[2]
+            else:
+                from_bar, to_bar = self._whole_section(piece, section)
         kb = self.keyboard
         t = kb.tuning
         bars = piece["score"]
@@ -3199,79 +3322,125 @@ class Tutor:
             raise TutorError(f"from_bar and to_bar must lie between 1 and {len(bars)}, from_bar first")
         if part not in ("upper", "lower", "both"):
             raise TutorError("part must be upper (right hand), lower (left hand) or both")
-        if not 0.1 <= speed <= 2:
-            raise TutorError("speed must be between 0.1 (a tenth of the tempo) and 2")
+        keys = (keys or "exact").strip().lower()
+        if keys not in self.KEY_CHOICES:
+            raise TutorError(f"keys must be one of: {', '.join(self.KEY_CHOICES)}")
+        # what each voice does: the call's output, a voice's own in the score, else sound
+        voices = piece.get("voices") or {}
+        outputs = {}
+        for staff in ("upper", "lower"):
+            chosen = output.get(staff) or next((v for k, v in output.items() if score_mod.VOICE_NAMES.get(str(k).lower()) == staff), None) \
+                if isinstance(output, dict) else output
+            outputs[staff] = (chosen or voices.get(staff, {}).get("output") or "sound").strip().lower()
+            if outputs[staff] not in score_mod.OUTPUTS + ("none",):
+                raise TutorError(f"output must be one of: {', '.join(score_mod.OUTPUTS)} (or per voice {{\"rh\": \"keys\", \"lh\": \"sound\"}})")
+        rules = self._rules_with(colors)
+        voice_rgb = {s: o["rgb"] for s, o in voices.items() if o.get("rgb")}
+        for v, c in (voice_colors or {}).items():
+            staff = score_mod.VOICE_NAMES.get(str(v).strip().lower())
+            if not staff:
+                raise TutorError(f"voice_colors: '{v}' is not a voice (rh or lh)")
+            voice_rgb[staff] = self._rgb(c)
+        if not any(rgb for rgb in voice_rgb.values()) and part == "both" and all(outputs[s] in ("keys", "both") for s in outputs):
+            voice_rgb = {"upper": ROLES["target"], "lower": ROLES["lh"]}       # two hands shown: told apart
         written = tuning_for(piece["tuning"]) if piece["tuning"] != t.edo else None
 
         def here(step: int) -> int:
             return t.retuned_from(written, step)[0] if written else step
 
-        # transposing: the whole piece by octaves so that most of it has a key (or as asked); then single
-        # notes that still have none go to the nearest octave that has one
-        every = [here(s) for bar in bars for events in bar["staves"].values() for _, _, steps in events for s in steps]
+        every = [here(s) for b in bars for events in b["staves"].values() for _, _, steps in events for s in steps]
         shift = self._fit_shift(every)[0] if octave is None else int(octave) * t.edo
-        tempi = sorted(piece.get("tempi") or [])
-        chosen = bars[from_bar - 1:to_bar]
-        from . import expression
-        perform = expression.Performance(piece)         # loudness, ritardandi, fermatas after the print's marks (expression.py)
-        by_time: dict[float, list] = {}
-        folded: dict[str, str] = {}
-        silent: list[str] = []
-        at = 0.0
-        slowest = None
-        for bar in chosen:
-            marked = [bpm for n, bpm in tempi if n <= bar["n"]]
-            bpm = (float(tempo_bpm) if tempo_bpm else (marked[-1] if marked else 60.0) * speed)
-            if not 10 <= bpm <= 400:
-                raise TutorError(f"that gives {bpm:.0f} quarter notes per minute in bar {bar['n']}; choose a speed or tempo_bpm between 10 and 400")
-            slowest = bpm if slowest is None else min(slowest, bpm)
-            quarter = 60.0 / bpm
-            for staff, events in bar["staves"].items():
-                if part not in (staff, "both"):
-                    continue
-                for beat, dur, steps in events:
-                    for step in steps:
-                        pitch = here(step) + shift
-                        if not kb.keys_for_pitch(pitch):
-                            near = next((pitch + k * t.edo for k in (-1, 1, -2, 2, -3, 3) if kb.keys_for_pitch(pitch + k * t.edo)), None)
-                            if near is None:
-                                silent.append(t.label(pitch))
-                                continue
-                            folded[t.label(pitch)] = t.label(near)
-                            pitch = near
-                        key = kb.keys_for_pitch(pitch)[0]
-                        velocity = perform.velocity(bar, beat, staff) or (84 if staff == "upper" else 68)
-                        by_time.setdefault(round(at + perform.seconds(bar, beat, quarter), 4), []).append(
-                            ((key.board, key.key), velocity, max(30, int(perform.held(bar, beat, dur, staff, quarter) * 950))))
-            at += perform.seconds(bar, bar["length"], quarter)
-        moments = sorted(by_time.items())
-        if not moments:
+        planned = score_mod.plan(piece, kb, from_bar, to_bar, part, here, shift, keys, outputs)
+        if not planned.items:
             raise TutorError("there is nothing to play in these bars for this part")
+        base_bpm = planned.bars[0][2]
+        beat_q = float(piece.get("beat_quarters") or 1.0)
+        now = time.monotonic()
+        told_follow = None
+        if follow:
+            if str(follow).strip().lower() != "drone":
+                raise TutorError('follow can only be "drone"')
+            if not self._drone_clock:
+                raise TutorError("no drone is sounding to follow; start one with drone first")
+            t0, pace, strings = self._drone_clock
+            rate = (60.0 / pace) / (base_bpm / beat_q)          # one beat of the score per string of the drone
+            cycle = pace * max(1, strings)
+            k = math.ceil((now + 0.3 - t0) / cycle)
+            start = t0 + k * cycle                               # with the drone's first string
+            told_follow = f"one beat per string of the drone ({60.0 / pace:.0f} beats per minute), starting with its first string"
+        else:
+            if not tempo_bpm and not 0.1 <= float(speed) <= 3:
+                raise TutorError("speed must be between 0.1 (a tenth of the tempo) and 3")
+            rate = (float(tempo_bpm) * beat_q / base_bpm) if tempo_bpm else float(speed)
+            start = now + 0.3
+        if not 10 <= base_bpm * rate <= 400:
+            raise TutorError(f"that gives {base_bpm * rate:.0f} quarter notes per minute; choose a speed or tempo_bpm that keeps it between 10 and 400")
+        repeat = int(repeat)
+        if repeat < 0:
+            raise TutorError("repeat: how many times through (1 = once), 0 = round and round until stopped")
+        shows = any(outputs[s] in ("keys", "both") for s in outputs)
         self._play_end()
+        if shows and self._lights_owner and self._lights_owner != "score":
+            raise TutorError(f"a {self._lights_owner} is running and lights the keys; wait for it or stop it first")
+        info = {"rules": rules, "voice_rgb": voice_rgb, "base_bpm": base_bpm, "beat_q": beat_q, "follow": bool(follow),
+                "own_colours": any(it.rgb for it in planned.items)}
+
+        def colour_of(it) -> tuple:
+            if it.rgb:
+                return it.rgb
+            ruled = self._rule_colour(it.sound_key, False, info["rules"]) if info["rules"] else None
+            return ruled or info["voice_rgb"].get(it.staff) or ROLES["target"]
+
+        def show(wanted):
+            self.lights.show(wanted)
+
+        def notes(on, off):
+            self.client.notes(on=on, off=off)
+
+        def ended(r):
+            if self._lights_owner == "score" and shows:
+                self._give_back_lights()
+            if self._playing and self._playing[0] is r:
+                self._playing = None
+
+        if shows:
+            self._lights_after = dict(self.lights.lit)
+            self._lights_owner = "score"
+            self.lights.hold(True)
+        lead = max(0.0, float(lead_beats or 0)) * 60.0 / base_bpm * beat_q
+        clock = score_mod.Clock(rate, start)
+        run = score_mod.Run(planned, clock, outputs, colour_of, show, notes, lead, repeat, on_end=ended)
+        run.info = info
         told = {"piece": piece["title"], "bars": f"{from_bar}-{to_bar}" if to_bar > from_bar else str(from_bar), "part": part,
-                "seconds": round(at, 1), "notes": sum(len(n) for _, n in moments)}
-        if tempo_bpm or speed != 1:
-            told["tempo"] = f"{slowest:.0f} quarter notes per minute" + ("" if tempo_bpm else f" ({speed:g} of the piece's tempo)")
+                "seconds": round(planned.length / rate, 1), "notes": len(planned.items),
+                "output": {("right hand" if s == "upper" else "left hand"): o for s, o in outputs.items()
+                           if any(it.staff == s for it in planned.items)}}
+        if piece["id"].startswith("mine/") or piece["id"] == "score":
+            told["id"] = piece["id"]
+        if told_follow:
+            told["follows"] = told_follow
+        elif tempo_bpm or speed != 1:
+            told["tempo"] = f"{base_bpm * rate / beat_q:.0f} beats per minute" + ("" if tempo_bpm else f" ({speed:g} of the piece's tempo)")
+        if repeat != 1:
+            told["repeat"] = "round and round until stopped" if repeat == 0 else f"{repeat} times"
         if shift:
             told["moved"] = f"the whole piece {self._shift_words(shift)} to fit the keyboard"
-        if folded:
-            told["moved_single_notes"] = (f"{len(folded)} notes outside the keyboard are played an octave or more away: "
-                                          + ", ".join(f"{a} as {b}" for a, b in list(folded.items())[:8]) + (" ..." if len(folded) > 8 else ""))
-        if silent:
-            told["left_out"] = sorted(set(silent))
+        told.update(planned.told)
         if written:
             told["approximated"] = f"written for {piece['tuning']} notes per octave, played on the nearest notes of {t.edo}"
         if piece.get("checked"):
             told["transcription"] = piece["checked"]["grade"]
-        if perform.assumed:
-            told["expression"] = perform.assumed
-        stop = threading.Event()
-        thread = threading.Thread(target=self._play_run, args=(moments, bool(lights), stop), name="tutor-play", daemon=True)
-        self._playing = (thread, stop, told)
-        thread.start()
+        if shows:
+            told["colours"] = self._score_colours_told(info)
+            told["keys"] = {"exact": "the one key each note is played on", "same_note": "every key that sounds each note",
+                            "all_octaves": "each note name in every octave"}[keys]
+        if planned.sections:
+            told["sections"] = [f"{n}: bars {a}-{b}" if b > a else f"{n}: bar {a}" for n, a, b in planned.sections]
+        self._playing = (run, None, told)
+        run.start()
         return {"playing": "started", **told,
-                "note": "It plays by itself and this call has returned: talk over it, or wait the seconds given. play_piece action stop (or stop) "
-                        "ends it. To let the player try, give them the same bars with library get and run_exercise."}
+                "note": "It plays by itself and this call has returned: talk over it. play_score action status says where it is; "
+                        "tempo, pause, resume, jump and colors change it while it plays; stop (or the stop tool) ends it."}
 
     def play_along(self, id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both", mode: str = "click",
                    speed: float = 1.0, tempo_bpm: float | None = None, nearest: bool = False, count_in: int = 1, click: bool = True,
@@ -3280,8 +3449,13 @@ class Tutor:
         """The player plays bars of a composition in time and the rhythm is judged: with a click
         (mode click) or at their own tempo (mode follow). All of it is in `playalong.py`."""
         if section is not None:
-            piece = self.music.piece(id) if id else None
-            if piece is not None and piece.get("score"):
+            piece = self._piece(id) if id else None
+            if piece is not None and piece.get("form_sections"):
+                found = next((r for r in piece["form_sections"] if str(r[0]).lower() == str(section).strip().lower()), None)
+                if found is None:
+                    raise TutorError(f"there is no section '{section}'; sections: {', '.join(r[0] for r in piece['form_sections'])}")
+                from_bar, to_bar = found[1], found[2]
+            elif piece is not None and piece.get("score"):
                 from_bar, to_bar = self._whole_section(piece, section)
         return playalong.run(self, id, from_bar, to_bar, part, mode, speed, tempo_bpm, nearest, count_in, click, accompany, level,
                              pause_s, progress)
@@ -3814,6 +3988,7 @@ class Tutor:
 
     def _drone_end(self) -> bool:
         drone, self._drone = self._drone, None
+        self._drone_clock = None
         if not drone:
             return False
         if drone[0] is None:            # sounding on the tanpura patch, which strikes the strings itself
@@ -3895,6 +4070,7 @@ class Tutor:
                     "pace": f"one string every {pace_s:g} s, round and round, until drone action stop (the stop tool leaves it sounding)"}
             self.tanpura.send("/tanpura/start", float(pace_s), max(1, min(int(loudness), 127)) / 127.0, *[float(t.hz(p)) for p in pitches])
             self._drone = (None, None, told)
+            self._drone_clock = (time.monotonic(), float(pace_s), len(pitches))     # it strikes its first string now
             return {"drone": "sounding", **told,
                     "note": "A tanpura of its own, apart from the keyboard's sound: the player can play any key over it. "
                             "Lower loudness if it covers the playing."}
@@ -3920,6 +4096,7 @@ class Tutor:
             told["not_on_this_keyboard"] = missing
         thread = threading.Thread(target=self._drone_run, args=(keys, float(pace_s), max(1, min(int(loudness), 127)), stop), name="tutor-drone", daemon=True)
         self._drone = (thread, stop, told)
+        self._drone_clock = (time.monotonic(), float(pace_s), len(keys))
         thread.start()
         return {"drone": "sounding", **told,
                 "sound": "keyboard",

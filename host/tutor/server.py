@@ -345,7 +345,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         keys), "exact" one key (the nearest to the light before), "all_octaves" that note name
         in every octave (no octave needed). `clear`: "all" or key ids. The change is made in one
         step. `colors` sets colour rules that every tool lighting notes keeps to (demo,
-        run_exercise, improvise) until changed: {"C": "orange", "vE": "yellow"}
+        run_exercise, improvise, play_score) until changed: {"C": "orange", "vE": "yellow"}
         (that note name in every octave), {"vE4": "yellow"} (only that note), "root" (root of
         a chord), "other" (every other note); a value "none" removes one rule, "reset" all.
         A light without role or color takes its rule's colour. The result names what is lit
@@ -408,26 +408,49 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
                               onsets=onsets, pulses=pulses, beats=beats, sound=sound, tap=tap, variant=variant)
 
     @server.tool()
-    def play_piece(action: str = "start", id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both",
-                   speed: float = 1.0, tempo_bpm: float | None = None, nearest: bool = False, lights: bool = False,
-                   octave: int | None = None, section: str | int | None = None) -> str:
-        """Play a composition of the library (tradition "composition") from one bar to another
-        (or `section` = a section of its outline, by number or label, instead of the bars),
-        as written: every note at its time and with its own length, held notes held, both
-        hands or one (`part` upper = right hand, lower = left hand, both). The server does the
-        timing, so fast passages come out even; you do not fetch or pass the notes. It
-        returns at once with the seconds it will take and plays by itself; action "stop" (or
-        the stop tool) ends it, "status" says what is playing. `speed` is a share of the
-        piece's own tempo (0.5 = half speed, for practice); `tempo_bpm` sets quarter notes per
-        minute instead. If the keyboard is in another tuning than the piece, pass
-        nearest=true to hear it on the nearest notes (say that it is an approximation), or
-        switch the tuning first. The piece is moved by octaves where the keyboard is too
-        small, and single notes outside it are played in a neighbouring octave: the result
-        says so (`moved`, `moved_single_notes`); `octave` forces the shift. `lights` shows
-        the struck keys, useful at slow speed only. Use it to let the player hear a passage
-        before and after practising it; use library get + demo when you want to teach the
-        notes step by step with fingers and names."""
-        return guard(tutor.play_piece, action, id, from_bar, to_bar, part, speed, tempo_bpm, nearest, lights, octave, section)
+    def play_score(action: str = "start", id: str | None = None, score: dict | None = None, name: str | None = None,
+                   from_bar: int = 1, to_bar: int | None = None, section: str | int | None = None, part: str = "both",
+                   output: str | dict | None = None, keys: str = "exact", speed: float = 1.0, tempo_bpm: float | None = None,
+                   follow: str | None = None, over_beats: float = 0, lead_beats: float = 0, repeat: int = 1,
+                   nearest: bool = False, octave: int | None = None, colors: dict | str | None = None,
+                   voice_colors: dict | None = None, bar: int | None = None) -> str:
+        """Play a score on the keyboard by itself, on one clock: every note at its time and with
+        its own length and loudness. WHAT: `id` of a library composition (library search
+        tradition=composition), or `score` (your own, below), or `name` / id "mine/<name>" (one
+        you saved). `from_bar`, `to_bar` or `section` (a section of the outline or of your score),
+        `part` upper (right hand), lower (left hand), both. HOW: `output` "sound", "keys" (only
+        the key presses are shown, silent: the player sees the rhythm and plays it), "both", or
+        per voice {"rh": "keys", "lh": "sound"} (accompaniment: one hand sounds, the other is
+        shown for the player). `keys` "exact" (the key each note is played on), "same_note"
+        (every key sounding it), "all_octaves". Colours: a note's own in the score, else
+        `voice_colors` {"rh": "orange", "lh": "blue"}, else the colour rules (set_lights colors,
+        or `colors` here), else white (and blue for the left hand when both are shown).
+        `lead_beats` shows the next notes dimly that many beats before they start. CLOCK:
+        `speed` (share of the score's tempo) or `tempo_bpm` (beats of its metre per minute; for
+        library pieces quarter notes), or follow "drone" (one beat per string of the sounding
+        drone, starting with its first string, so the keys keep exactly to it). `repeat`: times
+        through, 0 = round and round until stopped. It returns at once; then, while it plays:
+        "status" (where: section, bar, beat; the tempo), "tempo" (speed or tempo_bpm; over_beats
+        for a gradual change), "pause", "resume", "jump" (bar or section), "colors" (colors or
+        voice_colors: recolours at once), "stop" (the stop tool too). Saved scores: "save"
+        (name + score; kept between sessions), "list", "show" (name), "delete" (name).
+        YOUR OWN SCORE: {"title", "tempo_bpm", "meter": "4/4", "voices": {"rh": {"output":
+        "keys", "color": "orange"}, "lh": {...}}, "sections": {"A": {"rh": [events], "lh":
+        [events]}, "B": {...}}, "form": ["A", "A", "B"]} (one section: "rh"/"lh" directly). An
+        event: {"note": "C4"} | {"notes": [..]} | {"chord": "C4 minor7"} | {"rest": true}, with
+        "beats" (its length in beats: 1, 0.5, "1/3" ...), optional "at" (where it starts in the
+        section, in beats; for syncopation and voices that start late), "lasts" (sounds or shows
+        shorter or longer than its beats), "tie" (joins the same notes before), "color",
+        "velocity" (1-127), and marks: "dynamic" (ppp..fff, sf), "hairpin" ("crescendo" or
+        "diminuendo": to the next event of that voice with a dynamic), "articulation" (accent,
+        staccato, tenuto ...), "fermata": true, "tempo" ("ritardando", "accelerando", with
+        "until": beats). The result names what it played and how; a score is checked before it
+        plays, and its errors name section, voice and event. play_along takes a saved score's
+        id too, to judge the player against it. If the keyboard is in another tuning than a
+        library piece, nearest=true plays it on the nearest notes (say it is an approximation);
+        it is moved by octaves to fit the keyboard (`octave` forces the shift)."""
+        return guard(tutor.play_score, action, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm,
+                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar)
 
     @server.tool()
     async def play_along(ctx: Context, id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both",
@@ -435,11 +458,12 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
                          count_in: int = 1, click: bool = True, accompany: bool = False, level: str = "beginner",
                          pause_s: float = 6.0, section: str | int | None = None) -> str:
         """The player plays bars of a composition of the library IN TIME, and you get their rhythm
-        judged against the score (run_exercise judges only the notes; play_piece only plays).
-        `id`, `from_bar`, `to_bar` (or `section` of the piece's outline instead of the bars),
+        judged against the score (run_exercise judges only the notes; play_score only plays).
+        `id` (a library composition, or a score saved with play_score: "mine/<name>"), `from_bar`, `to_bar`
+        (or `section` of the piece's outline or of the score instead of the bars),
         `part` (upper = right hand, lower = left hand, both),
         `speed` (share of the piece's tempo; start at 0.5 to 0.7) or `tempo_bpm`, `nearest` as
-        in play_piece. `mode` "click" (default): after `count_in` bars of clicks (0 to 2) the
+        in play_score. `mode` "click" (default): after `count_in` bars of clicks (0 to 2) the
         click goes on at the tempo and the player follows it; click=false leaves only the
         count-in. `mode` "follow": no click, the player starts when ready and sets the tempo;
         the take ends at the last note, or when they stop for `pause_s` seconds. `accompany`

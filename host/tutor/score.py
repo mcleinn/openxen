@@ -1,0 +1,642 @@
+"""Scores the tutor plays (`play_score`): a composition of the library or a score the teacher
+writes, sounded, shown as key presses, or both, on one master clock that can be changed while it
+runs (tempo, pause, jump, following the drone).
+
+A teacher's score (JSON) is compiled into the library's own piece format (bars in two staves with
+expression marks, see `library_build.py` and `expression.py`), so that everything that plays or
+judges a library piece takes it as it is: `Performance` turns its dynamics into loudness, and
+`play_along` judges the player against it.
+
+    {"title": "major, minor, neutral", "tempo_bpm": 60, "meter": "4/4",
+     "voices": {"rh": {"output": "keys", "color": "orange"}, "lh": {"output": "sound"}},
+     "sections": {"A": {"rh": [{"chord": "C4 major7", "beats": 4, "dynamic": "p", "hairpin": "crescendo"},
+                               {"notes": ["C4", "Eb4", "G4", "Bb4"], "beats": 4, "dynamic": "f"}],
+                        "lh": [{"note": "C3", "beats": 8}]},
+                  "B": {...}},
+     "form": ["A", "A", "B"]}
+
+A section without "sections" can be given directly ({"rh": [...], "lh": [...]}). An event is
+{"note"} | {"notes": [...]} | {"chord": "C4 minor7", "inversion"} | {"rest": true}, with
+"beats" (its length in beats of the metre, default 1; 0.5, 1/3 ...), optional "at" (where it
+starts, in beats from the start of the section; the next event follows it), "lasts" (how long
+it sounds or shows, if shorter or longer than "beats"), "tie" (joins the same notes before),
+"color", "velocity", and marks: "dynamic" (ppp .. fff, sf ...), "hairpin" ("crescendo" or
+"diminuendo", up to the next event of that voice with a dynamic), "articulation" (accent,
+marcato, staccato, staccatissimo, tenuto), "fermata": true, "tempo" ("ritardando",
+"accelerando" with "until": beats it lasts).
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import expression
+
+VOICE_NAMES = {"rh": "upper", "right": "upper", "upper": "upper", "melody": "upper", "treble": "upper",
+               "lh": "lower", "left": "lower", "lower": "lower", "bass": "lower"}
+OUTPUTS = ("sound", "keys", "both")
+DYNAMICS = set(expression.LEVELS) | {"sf", "sfz", "fz", "rf", "fp", "sfp"}
+ARTICULATIONS = ("accent", "marcato", "staccato", "staccatissimo", "tenuto")
+TEMPO_WORDS = ("ritardando", "rallentando", "ritenuto", "accelerando")
+EVENT_KEYS = {"note", "notes", "chord", "inversion", "rest", "beats", "at", "lasts", "tie", "color", "velocity", "label",
+              "dynamic", "hairpin", "articulation", "fermata", "tempo", "until"}
+LEGATO = 0.95           # a sounding note ends a little before its full length, so repeated notes are heard
+
+
+class ScoreError(ValueError):
+    pass
+
+
+def slug(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    if not s:
+        raise ScoreError("give the score a name (letters or digits)")
+    return s[:60]
+
+
+# --- a teacher's score -> a piece in the library's format ---
+
+def _meter(text: str) -> tuple[str, float, float]:
+    m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", str(text or "4/4"))
+    if not m or int(m.group(1)) < 1 or int(m.group(2)) not in (1, 2, 4, 8, 16):
+        raise ScoreError(f"meter must be like 4/4, 3/4 or 6/8, not '{text}'")
+    count, unit = int(m.group(1)), int(m.group(2))
+    return f"{count}/{unit}", count * 4.0 / unit, 4.0 / unit       # time signature, quarters per bar, quarters per beat
+
+
+def _number(value, what: str) -> float:
+    if isinstance(value, str) and re.fullmatch(r"\s*\d+\s*/\s*\d+\s*", value):     # "1/3"
+        a, b = value.split("/")
+        return int(a) / int(b)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ScoreError(f"{what} must be a number (beats), not '{value}'") from None
+
+
+def _pitches(ev: dict, tuning, where: str) -> list[int]:
+    if ev.get("rest"):
+        return []
+    names = [ev["note"]] if ev.get("note") else ev.get("notes")
+    if names:
+        if isinstance(names, str):
+            names = [names]
+        out = []
+        for name in names:
+            try:
+                pitch, has_octave = tuning.parse(str(name))
+            except Exception as e:
+                raise ScoreError(f"{where}: '{name}' is not a note of this tuning ({e})") from None
+            if not has_octave:
+                raise ScoreError(f"{where}: '{name}' needs an octave (for example {str(name).strip()}4)")
+            out.append(pitch)
+        return out
+    if ev.get("chord"):
+        parts = str(ev["chord"]).split(maxsplit=1)
+        try:
+            root, has_octave = tuning.parse(parts[0])
+            if not has_octave:
+                raise ScoreError(f"{where}: the chord's root '{parts[0]}' needs an octave (for example {parts[0]}4 major)")
+            chord = tuning.chord(root, parts[1] if len(parts) > 1 else "major", int(ev.get("inversion") or 0), parts[0])
+        except ScoreError:
+            raise
+        except Exception as e:
+            raise ScoreError(f"{where}: chord '{ev['chord']}': {e}") from None
+        return list(chord.pitches)
+    raise ScoreError(f"{where}: an event needs note, notes, chord or rest")
+
+
+def compile_score(src: dict, tuning, rgb_of) -> dict:
+    """A teacher's score -> a piece as the library holds compositions (`score`: bars with
+    `staves` upper and lower of (beat, length, steps), `expression` marks per bar), plus what
+    only such a score has: `extra` per note (colour, velocity), `voices` (output and colour per
+    staff) and `form_sections` (label, first bar, last bar) for jumping. `rgb_of` turns a colour
+    word into RGB (the tutor's own, so the same words work everywhere)."""
+    if not isinstance(src, dict):
+        raise ScoreError("a score is an object: {\"title\", \"tempo_bpm\", \"meter\", \"sections\" or \"rh\"/\"lh\", \"form\"}")
+    time_sig, bar_q, beat_q = _meter(src.get("meter", "4/4"))
+    bpm = _number(src.get("tempo_bpm", 80), "tempo_bpm")
+    if not 10 <= bpm <= 400:
+        raise ScoreError("tempo_bpm must be between 10 and 400 (beats of the metre per minute)")
+    bpm_quarters = bpm * beat_q             # the library counts tempo in quarter notes
+    if "sections" in src:
+        sections = src["sections"]
+        if not isinstance(sections, dict) or not sections:
+            raise ScoreError("sections must be {name: {voice: [events]}}")
+    else:
+        own = {k: v for k, v in src.items() if k in VOICE_NAMES or k == "events"}
+        if not own:
+            raise ScoreError("give sections, or the voices directly (rh, lh: lists of events)")
+        sections = {"A": {("rh" if k == "events" else k): v for k, v in own.items()}}
+    form = src.get("form") or list(sections)
+    if isinstance(form, str):
+        form = [form]
+    for name in form:
+        if name not in sections:
+            raise ScoreError(f"form names section '{name}', which is not among the sections ({', '.join(sections)})")
+    voices: dict[str, dict] = {}
+    for vname, opts in (src.get("voices") or {}).items():
+        staff = VOICE_NAMES.get(str(vname).strip().lower())
+        if not staff:
+            raise ScoreError(f"voice '{vname}': voices are rh (right hand, upper) and lh (left hand, lower)")
+        opts = dict(opts or {})
+        if opts.get("output") and opts["output"] not in OUTPUTS:
+            raise ScoreError(f"voice {vname}: output must be one of {', '.join(OUTPUTS)}")
+        if opts.get("color"):
+            opts["rgb"] = rgb_of(opts["color"])
+        voices[staff] = opts
+
+    notes: list[dict] = []          # q (quarters from the start), dur, pitches, staff, ev
+    bars: list[dict] = []
+    form_sections: list[tuple[str, int, int]] = []
+    q0 = 0.0
+    for pass_no, name in enumerate(form):
+        sec = sections[name]
+        if not isinstance(sec, dict):
+            raise ScoreError(f"section {name} must be {{voice: [events]}}")
+        length = 0.0
+        for vname, events in sec.items():
+            if vname == "bars":
+                continue
+            staff = VOICE_NAMES.get(str(vname).strip().lower())
+            if not staff:
+                raise ScoreError(f"section {name}: '{vname}' is not a voice (rh or lh)")
+            if not isinstance(events, list):
+                raise ScoreError(f"section {name}, {vname}: a list of events")
+            cursor = 0.0
+            for i, ev in enumerate(events):
+                where = f"section {name}, {vname}, event {i + 1}"
+                if not isinstance(ev, dict):
+                    raise ScoreError(f"{where}: an event is an object such as {{\"note\": \"C4\", \"beats\": 1}}")
+                unknown = set(ev) - EVENT_KEYS
+                if unknown:
+                    raise ScoreError(f"{where}: unknown {', '.join(sorted(unknown))}; an event knows {', '.join(sorted(EVENT_KEYS))}")
+                beats = _number(ev.get("beats", 1), f"{where}: beats")
+                if beats <= 0:
+                    raise ScoreError(f"{where}: beats must be more than 0")
+                start = _number(ev["at"], f"{where}: at") * beat_q if "at" in ev else cursor
+                if start < 0:
+                    raise ScoreError(f"{where}: at must not be negative")
+                cursor = start + beats * beat_q
+                lasts = _number(ev.get("lasts", beats), f"{where}: lasts") * beat_q
+                if lasts <= 0:
+                    raise ScoreError(f"{where}: lasts must be more than 0")
+                pitches = _pitches(ev, tuning, where)
+                for word, allowed in (("dynamic", DYNAMICS), ("hairpin", ("crescendo", "diminuendo")),
+                                      ("articulation", ARTICULATIONS), ("tempo", TEMPO_WORDS + ("a tempo",))):
+                    if ev.get(word) and str(ev[word]).strip().lower() not in allowed:
+                        raise ScoreError(f"{where}: {word} must be one of {', '.join(sorted(allowed))}")
+                rgb = rgb_of(ev["color"]) if ev.get("color") else None
+                velocity = None
+                if ev.get("velocity") is not None:
+                    velocity = int(_number(ev["velocity"], f"{where}: velocity"))
+                    if not 1 <= velocity <= 127:
+                        raise ScoreError(f"{where}: velocity must be 1 to 127")
+                prev = next((n for n in reversed(notes) if n["staff"] == staff and n["pitches"]), None)
+                if ev.get("tie") and prev and sorted(prev["pitches"]) == sorted(pitches) and abs(prev["q"] + prev["dur"] - (q0 + start)) < 1e-6:
+                    prev["dur"] += lasts
+                    length = max(length, cursor)
+                    continue
+                notes.append({"q": q0 + start, "dur": lasts, "pitches": pitches, "staff": staff, "ev": ev, "rgb": rgb,
+                              "velocity": velocity, "section": name, "pass": pass_no})
+            length = max(length, cursor)
+        nbars = int(sec.get("bars") or max(1, math.ceil(length / bar_q - 1e-9)))
+        first = len(bars) + 1
+        for _ in range(nbars):
+            bars.append({"n": len(bars) + 1, "length": bar_q, "time": time_sig, "staves": {"upper": [], "lower": []},
+                         "expression": [], "extra": {"upper": [], "lower": []}})
+        form_sections.append((str(name), first, len(bars)))
+        q0 += nbars * bar_q
+    if not any(n["pitches"] for n in notes):
+        raise ScoreError("the score has no notes")
+
+    def place(q: float) -> tuple[int, float]:
+        """Bar index and beat (quarters) of a moment."""
+        i = min(int((q + 1e-9) // bar_q), len(bars) - 1)
+        return i, round(q - i * bar_q, 4)
+
+    def bar_beat(q: float) -> list:
+        if q >= q0 - 1e-9:
+            return [len(bars) + 1, 0]       # the end of the piece
+        i, beat = place(q)
+        return [bars[i]["n"], beat]
+
+    for k, n in enumerate(notes):
+        i, beat = place(n["q"])
+        bar, ev, hand = bars[i], n["ev"], "right" if n["staff"] == "upper" else "left"
+        if n["pitches"]:
+            bar["staves"][n["staff"]].append((beat, round(n["dur"], 4), n["pitches"]))
+            bar["extra"][n["staff"]].append({"rgb": n["rgb"], "velocity": n["velocity"], "label": ev.get("label"), "section": n["section"]})
+        if ev.get("dynamic"):
+            bar["expression"].append({"type": "dynamic", "beat": beat, "hand": hand, "value": str(ev["dynamic"]).strip().lower()})
+        if ev.get("hairpin"):
+            target = next((m["q"] for m in notes[k + 1:] if m["staff"] == n["staff"] and m["ev"].get("dynamic")), q0)
+            bar["expression"].append({"type": str(ev["hairpin"]).strip().lower(), "beat": beat, "hand": hand, "to": bar_beat(target)})
+        if ev.get("articulation"):
+            bar["expression"].append({"type": "articulation", "beat": beat, "hand": hand, "value": str(ev["articulation"]).strip().lower()})
+        if ev.get("fermata"):
+            bar["expression"].append({"type": "fermata", "beat": beat, "hand": "both"})
+        if ev.get("tempo"):
+            word = str(ev["tempo"]).strip().lower()
+            mark = {"type": "tempo", "beat": beat, "hand": "both", "value": word, "text": word}
+            if ev.get("until") is not None:
+                mark["to"] = bar_beat(n["q"] + _number(ev["until"], "until") * beat_q)
+            bar["expression"].append(mark)
+    for bar in bars:                         # the library keeps each staff in time order
+        for staff in ("upper", "lower"):
+            order = sorted(range(len(bar["staves"][staff])), key=lambda j: bar["staves"][staff][j][0])
+            bar["staves"][staff] = [bar["staves"][staff][j] for j in order]
+            bar["extra"][staff] = [bar["extra"][staff][j] for j in order]
+    return {"title": str(src.get("title") or "untitled"), "tradition": "composition", "tuning": tuning.edo,
+            "tempi": [(1, bpm_quarters)], "score": bars, "voices": voices, "form_sections": form_sections,
+            "beat_quarters": beat_q, "source": src}
+
+
+# --- a piece -> what to play and show, in score seconds ---
+
+@dataclass
+class Item:
+    t: float                    # score seconds from the start of the chosen bars (at rate 1)
+    dur: float                  # score seconds it sounds and shows
+    pitch: int
+    staff: str
+    velocity: int
+    sound_key: object           # the one key that sounds it
+    light_keys: tuple           # the keys that show it
+    rgb: tuple | None           # its own colour, if the score gives one
+    bar: int
+    beat: float
+    label: str | None = None
+
+
+@dataclass
+class Plan:
+    items: list[Item]
+    length: float                               # score seconds of the chosen bars
+    bars: list[tuple[int, float, float]]        # (bar number, start in score seconds, quarter notes per minute)
+    sections: list[tuple[str, int, int]] = field(default_factory=list)
+    told: dict = field(default_factory=dict)
+
+
+def plan(piece: dict, kb, from_bar: int, to_bar: int, part: str, here, shift: int, keys: str, voices_out: dict[str, str]) -> Plan:
+    """The notes of bars `from_bar`..`to_bar` as items in score seconds at the piece's own tempo
+    (loudness, ritardandi and fermatas as `Performance` reads the marks). `here` carries a step of
+    the piece's tuning to the keyboard's, `shift` moves the whole piece; single notes without a
+    key go to the nearest octave that has one. `keys`: exact | same_note | all_octaves."""
+    t = kb.tuning
+    bars = piece["score"]
+    chosen = bars[from_bar - 1:to_bar]
+    perform = expression.Performance(piece)
+    tempi = sorted(piece.get("tempi") or [])
+    items: list[Item] = []
+    rows: list[tuple[int, float, float]] = []
+    folded: dict[str, str] = {}
+    silent: list[str] = []
+    last_key: dict[str, object] = {}
+    at = 0.0
+    for bar in chosen:
+        marked = [bpm for n, bpm in tempi if n <= bar["n"]]
+        bpm = marked[-1] if marked else 60.0
+        quarter = 60.0 / bpm
+        rows.append((bar["n"], at, bpm))
+        extra = bar.get("extra") or {}
+        for staff, events in bar["staves"].items():
+            if part not in (staff, "both"):
+                continue
+            ex = extra.get(staff) or []
+            for j, (beat, dur, steps) in enumerate(events):
+                own = ex[j] if j < len(ex) else {}
+                start = at + perform.seconds(bar, beat, quarter)
+                length = perform.held(bar, beat, dur, staff, quarter)
+                velocity = own.get("velocity") or perform.velocity(bar, beat, staff) or (84 if staff == "upper" else 68)
+                for step in steps:
+                    pitch = here(step) + shift
+                    if not kb.keys_for_pitch(pitch):
+                        near = next((pitch + k * t.edo for k in (-1, 1, -2, 2, -3, 3) if kb.keys_for_pitch(pitch + k * t.edo)), None)
+                        if near is None:
+                            silent.append(t.label(pitch))
+                            continue
+                        folded[t.label(pitch)] = t.label(near)
+                        pitch = near
+                    sound = kb.keys_for_pitch(pitch, near=last_key.get(staff) or kb.centre())[0]
+                    last_key[staff] = sound
+                    if keys == "same_note":
+                        shown = tuple(kb.keys_for_pitch(pitch, near=sound))
+                    elif keys == "all_octaves":
+                        shown = tuple(k for k in kb.keys.values() if k.pitch % t.edo == pitch % t.edo)
+                    else:
+                        shown = (sound,)
+                    items.append(Item(round(start, 4), max(0.03, length), pitch, staff, int(velocity), sound, shown,
+                                      own.get("rgb"), bar["n"], float(beat), own.get("label")))
+        at += perform.seconds(bar, bar["length"], quarter)
+    told: dict = {}
+    if folded:
+        told["moved_single_notes"] = (f"{len(folded)} notes outside the keyboard are played an octave or more away: "
+                                      + ", ".join(f"{a} as {b}" for a, b in list(folded.items())[:8]) + (" ..." if len(folded) > 8 else ""))
+    if silent:
+        told["left_out"] = sorted(set(silent))
+    if perform.assumed:
+        told["expression"] = perform.assumed
+    sections = [(name, a, b) for name, a, b in piece.get("form_sections") or [] if b >= from_bar and a <= to_bar]
+    items.sort(key=lambda it: (it.t, it.pitch))
+    return Plan(items, at, rows, sections, told)
+
+
+# --- playing a plan on one master clock ---
+
+class Clock:
+    """Score seconds -> wall seconds at a rate (2 = twice the score's tempo), changed while it
+    runs without a jump in position: re-anchored where it is."""
+
+    def __init__(self, rate: float, start_wall: float):
+        self.rate = rate
+        self.anchor_wall = start_wall
+        self.anchor_score = 0.0
+        self.paused_at: float | None = None
+        self.ramp: tuple[float, float, float, float] | None = None     # (from score s, to score s, from rate, to rate)
+
+    def position(self, now: float) -> float:
+        if self.paused_at is not None:
+            return self.paused_at
+        return self.anchor_score + max(0.0, now - self.anchor_wall) * self.rate if now >= self.anchor_wall else self.anchor_score
+
+    def wall(self, score_s: float) -> float:
+        return self.anchor_wall + (score_s - self.anchor_score) / self.rate
+
+    def set_rate(self, rate: float, now: float) -> None:
+        pos = self.position(now)
+        self.anchor_score, self.anchor_wall, self.rate = pos, max(now, self.anchor_wall), rate
+
+    def step_ramp(self, now: float) -> None:
+        """During a gradual tempo change: the rate for where the clock is now."""
+        if not self.ramp or self.paused_at is not None:
+            return
+        a, b, r0, r1 = self.ramp
+        pos = self.position(now)
+        if pos >= b:
+            self.set_rate(r1, now)
+            self.ramp = None
+        else:
+            self.set_rate(r0 + (r1 - r0) * max(0.0, pos - a) / (b - a), now)
+
+    def pause(self, now: float) -> None:
+        if self.paused_at is None:
+            self.paused_at = self.position(now)
+
+    def resume(self, now: float, lead: float = 0.0) -> None:
+        if self.paused_at is not None:
+            self.anchor_score, self.anchor_wall, self.paused_at = self.paused_at, now + lead, None
+
+    def jump(self, score_s: float, now: float, lead: float = 0.3) -> None:
+        self.anchor_score, self.anchor_wall = score_s, now + lead
+        if self.paused_at is not None:
+            self.paused_at = score_s
+
+
+class Run(threading.Thread):
+    """One score being played: sounds and shows its items on the clock, round and round if
+    looping, until stopped. `show(keys -> rgb)` puts lights up, `notes(on, off)` sounds keys."""
+
+    def __init__(self, plan: Plan, clock: Clock, outputs: dict[str, str], colour_of, show, notes, lead: float, repeat: int,
+                 on_end=None):
+        super().__init__(name="tutor-score", daemon=True)
+        self.on_end = on_end            # called when it is over (stopped or at its end), from its thread
+        self.plan, self.clock, self.outputs = plan, clock, outputs
+        self.colour_of, self.show, self.notes = colour_of, show, notes
+        self.lead = lead                 # score seconds a note's keys show dimly before it starts
+        self.repeat = repeat             # passes through the bars; 0 = until stopped
+        self.cond = threading.Condition()
+        self.stopped = False
+        self.passes_done = 0
+        self.log: list[tuple[float, int, str, int, int]] = []      # wall time struck, pitch, staff, pass, item
+        self._actions = self._make_actions()
+        self._jumped = False
+        self._relight = False
+        self.error: str | None = None
+
+    def _make_actions(self) -> list[tuple[float, int, int]]:
+        """(score s, kind, item index); kind 0 = off, 1 = preview, 2 = on: at one moment, ends first."""
+        acts = []
+        for i, it in enumerate(self.plan.items):
+            out = self.outputs.get(it.staff, "sound")
+            if out == "none":
+                continue
+            acts.append((it.t, 2, i))
+            acts.append((it.t + it.dur * (LEGATO if out != "keys" else 0.97), 0, i))
+            if self.lead > 0 and out in ("keys", "both"):
+                acts.append((max(0.0, it.t - self.lead), 1, i))
+        acts.sort(key=lambda a: (a[0], a[1]))
+        return acts
+
+    # control from other threads
+    def control(self, fn, jumped: bool = False, relight: bool = False) -> None:
+        """Change the clock (tempo, pause, resume, jump) while it runs. `jumped`: the position
+        moved, so what sounds is let go and the score goes on from there. `relight`: the colours
+        changed, show what is lit again in them."""
+        with self.cond:
+            fn(self.clock, time.monotonic())
+            if jumped:
+                self._jumped = True
+            if relight:
+                self._relight = True
+            self.cond.notify_all()
+
+    def stop(self) -> None:
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
+
+    def where(self, now: float | None = None) -> dict:
+        now = time.monotonic() if now is None else now
+        pos = self.clock.position(now)
+        pass_no = int(pos // self.plan.length) if self.plan.length > 0 else 0
+        inside = pos - pass_no * self.plan.length
+        row = max((r for r in self.plan.bars if r[1] <= inside + 1e-9), key=lambda r: r[1], default=self.plan.bars[0])
+        beat = (inside - row[1]) * row[2] / 60.0
+        out = {"bar": row[0], "beat": round(beat + 1, 2), "pass": pass_no + 1}
+        sec = next((name for name, a, b in self.plan.sections if a <= row[0] <= b), None)
+        if sec:
+            out["section"] = sec
+        return out
+
+    def run(self) -> None:
+        import bisect
+        sounding: dict = {}         # address -> item index that owns it
+        lit: dict[int, tuple] = {}  # item index -> its keys, while shown
+        preview: dict[int, tuple] = {}
+        items = self.plan.items
+        length = self.plan.length
+        times = [a[0] for a in self._actions]
+        try:
+            pass_no, idx = 0, 0
+            while True:
+                with self.cond:
+                    if self.stopped:
+                        return
+                    now = time.monotonic()
+                    self.clock.step_ramp(now)
+                    if self._jumped:            # jump, resume: go on exactly from the clock's position
+                        self._jumped = False
+                        self._release(sounding, lit, preview)
+                        pos = self.clock.position(now)
+                        pass_no = int(pos // length) if length > 0 else 0
+                        idx = bisect.bisect_left(times, pos - pass_no * length - 1e-6)
+                    if self._relight:
+                        self._relight = False
+                        self._light(lit, preview)
+                    if self.clock.paused_at is not None:
+                        self._release(sounding, lit, preview)
+                        self.cond.wait(0.5)
+                        continue
+                    if self.repeat and pass_no >= self.repeat:
+                        return
+                    if idx >= len(self._actions):
+                        due_wall = self.clock.wall((pass_no + 1) * length)
+                    else:
+                        due_wall = self.clock.wall(pass_no * length + self._actions[idx][0])
+                    wait = due_wall - now
+                    if wait > 0.002:
+                        self.cond.wait(min(wait, 0.05) if self.clock.ramp else wait)
+                        continue
+                    if idx >= len(self._actions):     # the pass is over
+                        self._release(sounding, lit, preview)
+                        pass_no += 1
+                        self.passes_done = pass_no
+                        idx = 0
+                        continue
+                    # everything due now, in one go: one change of the lights, one call for the notes
+                    changed = False
+                    on, off = [], []
+                    while idx < len(self._actions) and self.clock.wall(pass_no * length + self._actions[idx][0]) <= now + 0.002:
+                        _, kind, i = self._actions[idx]
+                        idx += 1
+                        it = items[i]
+                        out = self.outputs.get(it.staff, "sound")
+                        addr = (it.sound_key.board, it.sound_key.key)
+                        if kind == 1:
+                            preview[i] = it.light_keys
+                            changed = True
+                        elif kind == 2:
+                            preview.pop(i, None)
+                            if out in ("sound", "both"):
+                                # its length goes with it as a guard (a note is never left hanging); the end is sent too,
+                                # so a tempo change while it sounds still ends it in time
+                                on.append((addr, it.velocity, max(30, int(it.dur * LEGATO / self.clock.rate * 1000))))
+                                sounding[addr] = i
+                            if out in ("keys", "both"):
+                                lit[i] = it.light_keys
+                                changed = True
+                            self.log.append((now, it.pitch, it.staff, pass_no, i))
+                        else:
+                            if sounding.get(addr) == i:
+                                off.append(addr)
+                                del sounding[addr]
+                            if lit.pop(i, None) is not None:
+                                changed = True
+                    if off or on:
+                        try:
+                            self.notes(on, off)
+                        except Exception:       # a keyboard away for a moment must not end the score
+                            pass
+                    if changed:
+                        self._light(lit, preview)
+        except Exception as e:                  # noqa: BLE001 - said in status, not lost in a thread
+            self.error = repr(e)
+        finally:
+            self._release(sounding, lit, preview, final=True)
+            if self.on_end:
+                try:
+                    self.on_end(self)
+                except Exception:
+                    pass
+
+    def _light(self, lit: dict, preview: dict) -> None:
+        wanted = {}
+        for i, keys in preview.items():
+            for k in keys:
+                wanted[k] = (70, 70, 70)
+        for i, keys in lit.items():
+            it = self.plan.items[i]
+            rgb = self.colour_of(it)
+            for k in keys:
+                wanted[k] = rgb
+        try:
+            self.show(wanted)
+        except Exception:
+            pass
+
+    def _release(self, sounding: dict, lit: dict, preview: dict, final: bool = False) -> None:
+        if sounding:
+            try:
+                self.notes([], list(sounding))
+            except Exception:
+                pass
+            sounding.clear()
+        if lit or preview:
+            lit.clear()
+            preview.clear()
+            if not final:
+                self._light(lit, preview)
+
+
+# --- saved scores ---
+
+class Store:
+    """The teacher's scores by name: JSON files in a folder (`host/tutor/state/scores`, per
+    machine), or in memory only."""
+
+    def __init__(self, folder: str | Path | None = None):
+        self.folder = Path(folder) if folder else None
+        self._mem: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    def save(self, name: str, score: dict, edo: int) -> str:
+        key = slug(name)
+        entry = {"name": name, "saved": time.strftime("%Y-%m-%d %H:%M"), "edo": edo, "score": score}
+        with self._lock:
+            if self.folder:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                tmp = self.folder / f"{key}.tmp"
+                tmp.write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
+                tmp.replace(self.folder / f"{key}.json")
+            else:
+                self._mem[key] = entry
+        return key
+
+    def get(self, name: str) -> dict | None:
+        key = slug(name.split("/", 1)[1] if name.startswith("mine/") else name)
+        with self._lock:
+            if self.folder:
+                p = self.folder / f"{key}.json"
+                return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+            return self._mem.get(key)
+
+    def delete(self, name: str) -> bool:
+        key = slug(name.split("/", 1)[1] if name.startswith("mine/") else name)
+        with self._lock:
+            if self.folder:
+                p = self.folder / f"{key}.json"
+                if p.exists():
+                    p.unlink()
+                    return True
+                return False
+            return self._mem.pop(key, None) is not None
+
+    def all(self) -> list[dict]:
+        with self._lock:
+            if self.folder:
+                if not self.folder.exists():
+                    return []
+                out = []
+                for p in sorted(self.folder.glob("*.json")):
+                    try:
+                        out.append({**json.loads(p.read_text(encoding="utf-8")), "key": p.stem})
+                    except ValueError:
+                        continue
+                return out
+            return [{**v, "key": k} for k, v in self._mem.items()]
