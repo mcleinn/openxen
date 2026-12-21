@@ -414,7 +414,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
                    follow: str | None = None, over_beats: float = 0, lead_beats: float = 0, repeat: int = 1,
                    nearest: bool = False, octave: int | None = None, colors: dict | str | None = None,
                    voice_colors: dict | None = None, bar: int | None = None, pressure: str | dict | list | None = None,
-                   level: str = "beginner") -> str:
+                   level: str = "beginner", advance: str = "clock", done_when: str = "sequence") -> str:
         """Play a score on the keyboard by itself, on one clock: every note at its time and with
         its own length and loudness. WHAT: `id` of a library composition (library search
         tradition=composition), or `score` (your own, below), or `name` / id "mine/<name>" (one
@@ -430,7 +430,13 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         `speed` (share of the score's tempo) or `tempo_bpm` (beats of its metre per minute; for
         library pieces quarter notes), or follow "drone" (one beat per string of the sounding
         drone, starting with its first string, so the keys keep exactly to it). `repeat`: times
-        through, 0 = round and round until stopped. It returns at once; then, while it plays:
+        through, 0 = round and round until stopped. `advance` "player": no clock, nothing
+        sounds; each bar's keys are lit all at once and stay lit until the player has played the
+        bar, then the next bar lights up by itself (no listening or set_lights needed: for "light
+        the major shape, and when I have played my figure, switch to the next chord"). Write
+        the player's figure into the bar, not only the chord, so the end of the bar is known;
+        `done_when` "sequence" (default: the bar's notes in their order, other notes in between
+        allowed) or "all_notes" (each note once, any order). It returns at once; then, while it plays:
         "status" (where: section, bar, beat; the tempo), "tempo" (speed or tempo_bpm; over_beats
         for a gradual change), "pause", "resume", "jump" (bar or section), "colors" (colors or
         voice_colors: recolours at once), "stop" (the stop tool too). "check" (also after it
@@ -463,7 +469,8 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         library piece, nearest=true plays it on the nearest notes (say it is an approximation);
         it is moved by octaves to fit the keyboard (`octave` forces the shift)."""
         return guard(tutor.play_score, action, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm,
-                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar, pressure, level)
+                     follow, over_beats, lead_beats, repeat, nearest, octave, colors, voice_colors, bar, pressure, level, advance,
+                     done_when)
 
     @server.tool()
     async def play_along(ctx: Context, id: str | None = None, from_bar: int = 1, to_bar: int | None = None, part: str = "both",

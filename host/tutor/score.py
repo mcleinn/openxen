@@ -824,6 +824,210 @@ class Run(threading.Thread):
                 self._light(lit, preview)
 
 
+# --- a score that waits for the player, bar by bar ---
+
+DONE_WHEN = ("sequence", "all_notes")
+
+
+class Follow(threading.Thread):
+    """One score shown bar by bar at the player's own pace: all keys of a bar are lit at once (in
+    their colours) and stay lit until the player has played the bar, then the next bar lights up in
+    one change of the lights, round and round if looping. Nothing sounds; the player plays.
+    `done_when` "sequence": the bar's notes in their order (notes struck together in any order
+    among themselves); other notes between them are allowed and counted as extra. "all_notes":
+    every note of the bar at least once, in any order. A note counts on any key it is shown on.
+    `next_press(timeout)` gives the pitch of the next key pressed, or None."""
+
+    def __init__(self, plan: Plan, outputs: dict[str, str], colour_of, show, next_press, repeat: int, done_when: str = "sequence",
+                 label=None, on_end=None):
+        super().__init__(name="tutor-score-follow", daemon=True)
+        if done_when not in DONE_WHEN:
+            raise ScoreError(f"done_when must be one of: {', '.join(DONE_WHEN)}")
+        self.plan, self.outputs, self.colour_of, self.show = plan, outputs, colour_of, show
+        self.next_press, self.repeat, self.done_when = next_press, repeat, done_when
+        self.label = label or str
+        self.on_end = on_end
+        self.clock = None
+        self.cond = threading.Condition()
+        self.stopped = False
+        self.paused = False
+        self.passes_done = 0
+        self.error: str | None = None
+        self.log: list = []             # kept empty: nothing is struck on a clock
+        self.bars_done: list[dict] = []  # {bar, pass, shown, done, extra} (wall times)
+        mine = [i for i, it in enumerate(plan.items) if outputs.get(it.staff, "keys") != "none"]
+        self.order: list[int] = []      # bar numbers with something to play, in their order
+        self.onsets: dict[int, list[list[int]]] = {}   # bar -> item indices struck together, in order
+        for n, _, _ in plan.bars:
+            its = [i for i in mine if plan.items[i].bar == n]
+            if not its:
+                continue
+            self.order.append(n)
+            groups: dict[float, list[int]] = {}
+            for i in its:
+                groups.setdefault(round(plan.items[i].t, 3), []).append(i)
+            self.onsets[n] = [groups[t] for t in sorted(groups)]
+        if not self.order:
+            raise ScoreError("there is nothing for the player to play in these bars")
+        self.ok = {i: {k.pitch for k in plan.items[i].light_keys} for i in mine}
+        self._at = 0                    # index into order
+        self._pass = 0
+        self._goto: int | None = None
+        self._relight = False
+        self._state = self._fresh()
+
+    def _fresh(self) -> dict:
+        return {"onset": 0, "matched": set(), "extra": 0, "shown": time.monotonic()}
+
+    # control from other threads
+    def stop(self) -> None:
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
+
+    def goto(self, bar: int) -> None:
+        with self.cond:
+            self._goto = self.order.index(bar)
+
+    def relight(self) -> None:
+        with self.cond:
+            self._relight = True
+
+    def set_paused(self, paused: bool) -> None:
+        with self.cond:
+            self.paused = paused
+            self._relight = True
+
+    def where(self, now: float | None = None) -> dict:
+        with self.cond:
+            n = self.order[self._at]
+            st = self._state
+            out = {"bar": n, "pass": self._pass + 1, "waiting": "for the player"}
+            notes = [i for g in self.onsets[n] for i in g]
+            done = sum(len(g) for g in self.onsets[n][:st["onset"]]) + len(st["matched"]) if self.done_when == "sequence" \
+                else len(st["matched"])
+            out["played"] = f"{done} of {len(notes)} notes of the bar"
+            if self.done_when == "sequence" and st["onset"] < len(self.onsets[n]):
+                left = [i for i in self.onsets[n][st["onset"]] if i not in st["matched"]]
+                out["next"] = " ".join(self.label(self.plan.items[i].pitch) for i in left)
+        sec = next((name for name, a, b in self.plan.sections if a <= n <= b), None)
+        if sec:
+            out["section"] = sec
+        if self.paused:
+            out["paused"] = True
+        return out
+
+    def _bar_lights(self) -> dict:
+        if self.paused:
+            return {}
+        wanted = {}
+        for g in self.onsets[self.order[self._at]]:
+            for i in g:
+                rgb = self.colour_of(self.plan.items[i])
+                for k in self.plan.items[i].light_keys:
+                    wanted.setdefault(k, rgb)
+        return wanted
+
+    def _light(self) -> None:
+        try:
+            self.show(self._bar_lights())
+        except Exception:
+            pass
+
+    def _played(self, pitch: int) -> bool:
+        """A key was pressed: True when it finishes the bar."""
+        st = self._state
+        groups = self.onsets[self.order[self._at]]
+        if self.done_when == "all_notes":
+            hit = [i for g in groups for i in g if i not in st["matched"] and pitch in self.ok[i]]
+            if hit:
+                st["matched"].update(i for g in groups for i in g if pitch in self.ok[i])
+            elif not any(pitch in self.ok[i] for g in groups for i in g):
+                st["extra"] += 1
+            return len(st["matched"]) == sum(len(g) for g in groups)
+        g = groups[st["onset"]]
+        hit = next((i for i in g if i not in st["matched"] and pitch in self.ok[i]), None)
+        if hit is None:
+            st["extra"] += 1
+            return False
+        st["matched"].add(hit)
+        if len(st["matched"]) == len(g):
+            st["onset"] += 1
+            st["matched"] = set()
+        return st["onset"] >= len(groups)
+
+    def run(self) -> None:
+        try:
+            self._light()
+            while True:
+                with self.cond:
+                    if self.stopped:
+                        return
+                    if self._goto is not None:
+                        self._at, self._goto = self._goto, None
+                        self._state = self._fresh()
+                        self._relight = True
+                    if self._relight:
+                        self._relight = False
+                        self._light()
+                pitch = self.next_press(0.1)
+                if pitch is None:
+                    continue
+                with self.cond:
+                    if self.stopped:
+                        return
+                    if self.paused or not self._played(pitch):
+                        continue
+                    now = time.monotonic()
+                    self.bars_done.append({"bar": self.order[self._at], "pass": self._pass, "shown": self._state["shown"],
+                                           "done": now, "extra": self._state["extra"]})
+                    self._at += 1
+                    if self._at >= len(self.order):
+                        self._at = 0
+                        self._pass += 1
+                        self.passes_done = self._pass
+                        if self.repeat and self._pass >= self.repeat:
+                            self._at = len(self.order) - 1
+                            return
+                    self._state = self._fresh()
+                    self._light()
+        except Exception as e:                  # noqa: BLE001 - said in status, not lost in a thread
+            self.error = repr(e)
+        finally:
+            try:
+                self.show({})
+            except Exception:
+                pass
+            if self.on_end:
+                try:
+                    self.on_end(self)
+                except Exception:
+                    pass
+
+    def report(self) -> dict:
+        """How the player went through the bars: rounds, seconds per bar, extra notes."""
+        with self.cond:
+            done = list(self.bars_done)
+        if not done:
+            return {"checked": "nothing yet: the player has not finished a bar"}
+        per: dict[int, list[dict]] = {}
+        for d in done:
+            per.setdefault(d["bar"], []).append(d)
+        rows = []
+        for n in self.order:
+            ds = per.get(n)
+            if not ds:
+                continue
+            secs = [round(d["done"] - d["shown"], 1) for d in ds]
+            rows.append({"bar": n, "times_played": len(ds), "seconds": secs[-6:],
+                         "extra_notes": sum(d["extra"] for d in ds)})
+        out = {"checked": f"{len(done)} bars finished, {self.passes_done} full round{'s' if self.passes_done != 1 else ''}",
+               "by_bar": rows,
+               "note": "seconds: from a bar lighting up until the player finished it (the first includes getting ready); "
+                       "extra notes: notes between the bar's notes that are not in it, or out of turn"}
+        return out
+
+
 # --- saved scores ---
 
 class Store:

@@ -616,7 +616,7 @@ What is different on this keyboard, and worth saying when it comes up:
 ## Scores: showing and playing a song in time
 
 `play_score` plays on the keyboard by itself, on one clock, while you talk; it does not wait
-for the player. Use it whenever something should happen IN TIME: never switch lights by hand
+for the player (unless `advance` "player", below). Use it whenever something should happen IN TIME: never switch lights by hand
 with set_lights and listen in a loop to follow a rhythm.
 
 - **Show, do not play**: `output` "keys" lights each key exactly while its note lasts and
@@ -637,6 +637,15 @@ with set_lights and listen in a loop to follow a rhythm.
   string, so the lights keep exactly to it; otherwise `speed` or `tempo_bpm`. While it plays:
   action "tempo" (slower for practice; `over_beats` for a gradual change), "pause", "resume",
   "jump" to a bar or section, "colors" to recolour, "status" to know where it is.
+- **At the player's own pace**: `advance` "player" has no clock and sounds nothing: each bar's
+  keys are lit all at once and stay lit until the player has played that bar, then the next
+  bar lights up by itself. Use it whenever the player says "show me the shape, and switch when
+  I have finished": never do that with set_lights and listen. Write the player's whole figure
+  into the bar (every note, the bass where it comes), not only the chord, so the tutor knows
+  where the bar ends; `done_when` "sequence" (default: the notes in their order, other notes in
+  between allowed) or "all_notes" (each once, any order). Use `repeat` 0 for round and round. Status
+  says the bar and the next note; "check" gives the seconds per bar and the extra notes;
+  "jump", "pause" (lights off), "resume" and "colors" work, "tempo" does not.
 - **Did they play it?** Let the player play along while the keys show (or a hand sounds), then
   action "check" (also after it ended): right, missing, wrong and extra notes, early or late
   by bar against the moments the score showed each note, and the dynamics against the marks

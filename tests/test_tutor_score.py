@@ -413,3 +413,94 @@ def test_one_voice_slides_and_brightens_on_its_own(setup):
     t.piano = None
     out = t.play_score(score={"tempo_bpm": 240, "rh": [{"note": "C4", "beats": 1, "vibrato": True}]}, output="sound")
     assert "cannot be heard here" in out["not_heard"]
+
+
+# --- a score that waits for the player (21 Dec: "when I'm finished with the major, it should switch over to the neutral") ---
+
+FIGURES = {
+    "title": "major to neutral, at my own pace", "tempo_bpm": 60, "meter": "4/4",
+    "sections": {
+        "maj": {"rh": [{"note": "C4", "beats": 0.5}, {"note": "E4", "beats": 0.5}, {"note": "G4", "beats": 0.5}, {"note": "B4", "beats": 0.5}],
+                "lh": [{"note": "C3", "beats": 2}]},
+        "neu": {"rh": [{"note": "C4", "beats": 0.5}, {"note": "vE4", "beats": 0.5}, {"note": "G4", "beats": 0.5}, {"note": "vB4", "beats": 0.5}],
+                "lh": [{"note": "C3", "beats": 2}]},
+    },
+    "form": ["maj", "neu"],
+}
+
+
+def play_note(t, fake, name):
+    key = t.keyboard.keys_for_pitch(T31.parse(name)[0])[0]
+    fake.press(key.board, key.key)
+    time.sleep(0.03)
+    fake.release(key.board, key.key)
+    time.sleep(0.03)
+
+
+def lit_names(t, fake):
+    kb = t.keyboard
+    return sorted({kb.at_address(b, k).name for (b, k) in fake.overlay_state})
+
+
+def wait_for(cond, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+def test_each_bar_stays_lit_until_the_player_has_played_it(setup):
+    t, fake, log = setup
+    rules = {"C": "orange", "E": "yellow", "vE": "yellow", "G": "blue", "B": "magenta", "vB": "magenta"}
+    out = t.play_score(score=FIGURES, advance="player", repeat=2, colors=rules)
+    assert out["playing"] == "started" and "seconds" not in out and "nothing sounds" in out["advance"]
+    assert out["output"] == {"right hand": "keys", "left hand": "keys"}
+    assert wait_for(lambda: lit_names(t, fake) == ["B4", "C3", "C4", "E4", "G4"])
+    time.sleep(1.2)                                                     # no clock: it waits
+    assert lit_names(t, fake) == ["B4", "C3", "C4", "E4", "G4"]
+    for n in ("C3", "C4", "E4", "D4", "G4"):                            # both hands at the start in any order; D4 is extra
+        play_note(t, fake, n)
+    st = t.play_score("status")
+    assert st["at"]["bar"] == 1 and st["at"]["next"] == "B4" and st["at"]["played"] == "4 of 5 notes of the bar"
+    with pytest.raises(TutorError, match="no tempo"):
+        t.play_score("tempo", speed=0.5)
+    play_note(t, fake, "B4")
+    assert wait_for(lambda: lit_names(t, fake) == ["C3", "C4", "G4", "vB4", "vE4"])
+    assert {colour_name(rgb) for rgb in fake.overlay_state.values()} == {"orange", "yellow", "blue", "magenta"}
+    for n in ("vB4", "C4", "C3", "vE4", "G4", "vB4"):                   # the vB4 before its turn does not count
+        play_note(t, fake, n)
+    assert wait_for(lambda: t.play_score("status")["at"].get("pass") == 2)
+    assert t.play_score("status")["at"]["played"] == "0 of 5 notes of the bar"
+    assert wait_for(lambda: lit_names(t, fake) == ["B4", "C3", "C4", "E4", "G4"])
+    for n in ("C4", "C3", "E4", "G4", "B4", "C3", "C4", "vE4", "G4"):
+        play_note(t, fake, n)
+    assert fake.brightened == 0 and all(hold for _, state, hold in log.overlays[1:])      # no flicker between the bars
+    play_note(t, fake, "vB4")
+    wait_end(t)
+    assert not any(on for _, on, _ in log.notes)                        # nothing sounded
+    assert fake.overlay_state == {}                                     # the lights given back at the end
+    rep = t.play_score("check")
+    assert rep["checked"] == "4 bars finished, 2 full rounds"
+    assert [(r["bar"], r["times_played"], r["extra_notes"]) for r in rep["by_bar"]] == [(1, 2, 1), (2, 2, 1)]
+
+
+def test_all_notes_in_any_order_and_jump(setup):
+    t, fake, log = setup
+    t.play_score(score=FIGURES, advance="player", done_when="all_notes", repeat=0)
+    assert wait_for(lambda: "E4" in lit_names(t, fake))
+    t.play_score("jump", bar=2)
+    assert wait_for(lambda: "vE4" in lit_names(t, fake))
+    for n in ("vB4", "G4", "vE4", "C3", "C4"):
+        play_note(t, fake, n)
+    assert wait_for(lambda: "E4" in lit_names(t, fake))                 # round and round: bar 1 again
+    t.play_score("pause")
+    assert wait_for(lambda: fake.overlay_state == {})
+    t.play_score("resume")
+    assert wait_for(lambda: "E4" in lit_names(t, fake))
+    assert t.play_score("stop") == {"playing": "stopped"}
+    with pytest.raises(TutorError, match="done_when"):
+        t.play_score(score=FIGURES, advance="player", done_when="whenever")
+    with pytest.raises(TutorError, match="advance"):
+        t.play_score(score=FIGURES, advance="soon")
