@@ -613,6 +613,14 @@ class Run(threading.Thread):
         self._jumped = False
         self._relight = False
         self.error: str | None = None
+        self.on_clock = None            # on_clock(clock, now): the clock changed (tempo, pause, jump, a gradual change going on)
+
+    def _tell_clock(self, now: float) -> None:
+        if self.on_clock:
+            try:
+                self.on_clock(self.clock, now)
+            except Exception:
+                pass
 
     def _make_actions(self) -> list[tuple[float, int, int]]:
         """(score s, kind, item index); kind 0 = off, 1 = preview, 2 = on: at one moment, ends first."""
@@ -634,7 +642,9 @@ class Run(threading.Thread):
         moved, so what sounds is let go and the score goes on from there. `relight`: the colours
         changed, show what is lit again in them."""
         with self.cond:
-            fn(self.clock, time.monotonic())
+            now = time.monotonic()
+            fn(self.clock, now)
+            self._tell_clock(now)
             if jumped:
                 self._jumped = True
             if relight:
@@ -668,6 +678,7 @@ class Run(threading.Thread):
         length = self.plan.length
         times = [a[0] for a in self._actions]
         next_press = 0.0
+        next_clock = 0.0            # during a gradual tempo change the screen is told the rate now and then
         sent: dict = {}             # address -> pressure value last sent
         try:
             pass_no, idx = 0, 0
@@ -677,6 +688,9 @@ class Run(threading.Thread):
                         return
                     now = time.monotonic()
                     self.clock.step_ramp(now)
+                    if self.clock.ramp and now >= next_clock:
+                        self._tell_clock(now)
+                        next_clock = now + 0.2
                     if self._jumped:            # jump, resume: go on exactly from the clock's position
                         self._jumped = False
                         self._release(sounding, lit, preview)
@@ -704,6 +718,8 @@ class Run(threading.Thread):
                     wait = due_wall - now
                     if pressed:
                         wait = min(wait, next_press - now)
+                    if self.clock.ramp:
+                        wait = min(wait, max(0.0, next_clock - now))
                     if wait > 0.002:
                         self.cond.wait(min(wait, 0.05) if self.clock.ramp else wait)
                         continue
@@ -878,6 +894,22 @@ class Follow(threading.Thread):
         self._goto: int | None = None
         self._relight = False
         self._state = self._fresh()
+        self.on_at = None               # on_at(plan item indices): the notes the player is to play next
+
+    def _tell_at(self) -> None:
+        """The notes waited for now: the next of the bar in sequence, else all not yet played."""
+        if not self.on_at:
+            return
+        groups = self.onsets[self.order[self._at]]
+        st = self._state
+        if self.done_when == "sequence":
+            left = [i for i in groups[min(st["onset"], len(groups) - 1)] if i not in st["matched"]] if st["onset"] < len(groups) else []
+        else:
+            left = [i for g in groups for i in g if i not in st["matched"]]
+        try:
+            self.on_at(left)
+        except Exception:
+            pass
 
     def _fresh(self) -> dict:
         return {"onset": 0, "matched": set(), "extra": 0, "shown": time.monotonic()}
@@ -962,6 +994,7 @@ class Follow(threading.Thread):
     def run(self) -> None:
         try:
             self._light()
+            self._tell_at()
             while True:
                 with self.cond:
                     if self.stopped:
@@ -970,6 +1003,7 @@ class Follow(threading.Thread):
                         self._at, self._goto = self._goto, None
                         self._state = self._fresh()
                         self._relight = True
+                        self._tell_at()
                     if self._relight:
                         self._relight = False
                         self._light()
@@ -979,7 +1013,10 @@ class Follow(threading.Thread):
                 with self.cond:
                     if self.stopped:
                         return
-                    if self.paused or not self._played(pitch):
+                    if self.paused:
+                        continue
+                    if not self._played(pitch):
+                        self._tell_at()
                         continue
                     now = time.monotonic()
                     self.bars_done.append({"bar": self.order[self._at], "pass": self._pass, "shown": self._state["shown"],
@@ -994,6 +1031,7 @@ class Follow(threading.Thread):
                             return
                     self._state = self._fresh()
                     self._light()
+                    self._tell_at()
         except Exception as e:                  # noqa: BLE001 - said in status, not lost in a thread
             self.error = repr(e)
         finally:

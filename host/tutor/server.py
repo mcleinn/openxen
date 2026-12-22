@@ -371,6 +371,24 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         return guard(tutor.set_lights, lights, clear, colors, keys, labels, legend)
 
     @server.tool()
+    def chart(action: str = "status", view: str | None = None, show: str | None = None,
+              at: int | str | dict | None = None, text: str | None = None, pin: bool = False, to: int | str | dict | None = None) -> str:
+        """The interval contour chart on the player's screen. It appears by itself while
+        play_score, demo or run_exercise runs: every note as a point, its height = steps from
+        the first note (or the root), lines between notes labelled with the move ("Up P5
+        (+18)"), points in the colours the keys are lit in, the current note ringed, scrolling
+        along; at the player's pace it waits with them. action "status": what is on it. "set":
+        `view` "notes" (evenly spaced, for reading intervals) or "rhythm" (time: note lengths,
+        rests, bar lines); melody and bass are two lines in different colours over each other;
+        `show` "auto" (while something plays), "show", "hide". "note": a
+        few words (60 characters at most, never a sentence) in a bubble pointing at a note: `at`
+        = its number (1 = the first; status says how many), {"bar": 2, "beat": 1}, or "now";
+        `pin` keeps it after the note has passed. Three notes at most stand at once. "mark": a
+        stretch of notes highlighted, `at` to `to`. "clear": your notes and marks away. Point at
+        the one thing you are talking about; say the rest."""
+        return guard(tutor.chart, action, view, show, at, text, pin, to)
+
+    @server.tool()
     async def demo(ctx: Context, steps: list[dict], tempo_bpm: float = 60, beats_per_step: float = 2,
                    hand: str = "right", fingers: bool = False, repeat: int = 1, outline: bool = False,
                    trill_rate: float | None = None, colors: dict | None = None) -> str:
@@ -744,13 +762,49 @@ def build_app(tutor: Tutor, host: str, token: str | None, log: CallLog | None = 
 
 
 class LightsLegend:
-    """ASGI wrapper: `GET /lights` answers what each lit colour means (Tutor.legend), for the
-    panel on the player's screen; everything else goes to the MCP app."""
+    """ASGI wrapper: `GET /screen` is the live stream of the player's screen (screen.py, as
+    server-sent events: the legend and the contour chart), `GET /lights` the legend once (for a
+    quick look); everything else goes to the MCP app."""
+
+    KEEPALIVE_S = 10.0
 
     def __init__(self, app, tutor: Tutor):
         self.app, self.tutor = app, tutor
 
+    async def _stream(self, send) -> None:
+        import queue as queue_mod
+        q = self.tutor.screen.subscribe()
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"text/event-stream"), (b"cache-control", b"no-store"), (b"x-accel-buffering", b"no")]})
+        quiet = 0.0
+        try:
+            while True:
+                try:
+                    ev = q.get_nowait()
+                except queue_mod.Empty:
+                    ev = None
+                if ev is None:
+                    ev = await anyio.to_thread.run_sync(lambda: _get(q, 0.5), abandon_on_cancel=True)
+                if ev is None:
+                    quiet += 0.5
+                    if quiet >= self.KEEPALIVE_S:
+                        quiet = 0.0
+                        await send({"type": "http.response.body", "body": b": keepalive\n\n", "more_body": True})
+                    continue
+                quiet = 0.0
+                await send({"type": "http.response.body", "body": b"data: " + json.dumps(ev, ensure_ascii=False).encode() + b"\n\n",
+                            "more_body": True})
+        except (OSError, anyio.get_cancelled_exc_class()):
+            raise
+        except Exception:
+            pass
+        finally:
+            self.tutor.screen.unsubscribe(q)
+
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path") == "/screen" and scope.get("method") == "GET":
+            await self._stream(send)
+            return
         if scope["type"] == "http" and scope.get("path") == "/lights" and scope.get("method") == "GET":
             try:
                 body = json.dumps(self.tutor.legend(), ensure_ascii=False).encode()
@@ -762,6 +816,14 @@ class LightsLegend:
             await send({"type": "http.response.body", "body": body})
             return
         await self.app(scope, receive, send)
+
+
+def _get(q, timeout: float):
+    import queue as queue_mod
+    try:
+        return q.get(timeout=timeout)
+    except queue_mod.Empty:
+        return None
 
 
 def parse_tilt(text: str) -> float:

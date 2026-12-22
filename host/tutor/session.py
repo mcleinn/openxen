@@ -157,6 +157,14 @@ class Lights:
         self.client = client
         self.lit: dict[str, tuple[tuple[int, int], Rgb]] = {}   # key id -> (address, colour)
         self.held = False       # layout colours kept dimmed also while no key is lit
+        self.on_change = None   # called after every change of what is lit (the legend on the screen)
+
+    def _changed(self) -> None:
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:
+                pass
 
     def hold(self, on: bool) -> None:
         """While a demo, exercise or light sequence runs, keep the layout colours dimmed also in
@@ -180,6 +188,7 @@ class Lights:
         elif gone or changed:
             self.client.overlay(set=changed, clear=gone or None, dim_base=DIM_BASE if not self.lit else None)
         self.lit = new
+        self._changed()
 
     def add(self, keys: dict[Key, Rgb]) -> None:
         merged = {kid: v for kid, v in self.lit.items()}
@@ -188,15 +197,18 @@ class Lights:
         if changed:
             self.client.overlay(set=changed, dim_base=DIM_BASE if not self.lit else None)
         self.lit = merged
+        self._changed()
 
     def remove(self, keys: list[Key]) -> None:
         gone = [self.lit.pop(k.id)[0] for k in keys if k.id in self.lit]
         if gone:
             self.client.overlay(clear="all" if not self.lit else gone)
+            self._changed()
 
     def clear(self) -> None:
         self.client.overlay(clear="all")
         self.lit = {}
+        self._changed()
 
 
 PRACTICE_NOTE = (
@@ -224,6 +236,10 @@ class Tutor:
         self._legend_labels: dict[Rgb, str] = {}    # the teacher's own meaning of a colour (set_lights labels)
         self._legend_fingers = False                # the lit keys are in their fingers' colours
         self._legend_mode = "auto"                  # the legend on the player's screen: auto | show | hide
+        from .screen import Screen
+        self.screen = Screen()                      # the player's screen: legend and contour chart, as a live stream
+        self._chart_no = 0
+        self.lights.on_change = self._screen_legend
         # while a demo, exercise or improvisation lights the keys itself: which, and the teacher's
         # lights that come back when it ends (set_lights meanwhile changes these)
         self._lights_owner: str | None = None
@@ -2843,6 +2859,95 @@ class Tutor:
             else:
                 self._legend_labels[rgb] = str(text).strip()
 
+    def _screen_legend(self) -> None:
+        try:
+            self.screen.set_legend(self.legend())
+        except Exception:           # the screen must never stop the lights
+            pass
+
+    def _chart_start(self, title: str, mode: str, events: list[tuple], length: float, repeat: int,
+                     bars: list | None = None) -> tuple[str, dict]:
+        """Send a chart to the player's screen; returns its id and {event key: chart index}."""
+        from .screen import chart_notes
+        self._chart_no += 1
+        cid = f"chart-{self._chart_no}"
+        notes, index = chart_notes(self.keyboard.tuning, events)
+        self.screen.start_chart({"id": cid, "title": title, "edo": self.keyboard.tuning.edo, "mode": mode,
+                                 "length": round(length, 4), "repeat": repeat, "notes": notes, "bars": bars or []})
+        return cid, index
+
+    CHART_ACTIONS = ("status", "set", "note", "mark", "clear")
+
+    def chart(self, action: str = "status", view: str | None = None, show: str | None = None,
+              at=None, text: str | None = None, pin: bool = False, to=None) -> dict:
+        """The contour chart on the player's screen: status | set (view, show) | note (a
+        short text pinned to a note) | mark (a stretch of notes) | clear (notes and marks)."""
+        from . import screen as screen_mod
+        action = (action or "status").strip().lower()
+        if action not in self.CHART_ACTIONS:
+            raise TutorError(f"action must be one of: {', '.join(self.CHART_ACTIONS)}")
+        sc = self.screen
+        if action == "set":
+            for name, value, allowed in (("view", view, screen_mod.VIEWS), ("show", show, screen_mod.SHOWS)):
+                if value is not None and str(value).strip().lower() not in allowed:
+                    raise TutorError(f"{name} must be one of: {', '.join(allowed)}")
+            sc.set_settings(view=view and view.strip().lower(), show=show and show.strip().lower())
+        elif action in ("note", "mark"):
+            if not sc.chart:
+                raise TutorError("no chart is on the screen: it shows while play_score, demo or run_exercise runs")
+            first = self._chart_note(at)
+            if action == "note":
+                words = " ".join(str(text or "").split())
+                if not words:
+                    raise TutorError("note needs text: a few words, e.g. \"the leap: a fifth\"")
+                if len(words) > screen_mod.MAX_NOTE_CHARS:
+                    raise TutorError(f"keep a note to {screen_mod.MAX_NOTE_CHARS} characters: a few words, not a sentence")
+                sc.add_note(first, words, bool(pin))
+            else:
+                last = self._chart_note(to) if to is not None else first
+                sc.add_mark(min(first, last), max(first, last))
+        elif action == "clear":
+            sc.clear_marks_and_notes()
+        out = {"screen": dict(sc.settings)}
+        if sc.chart:
+            notes = sc.chart["notes"]
+            out["chart"] = {"title": sc.chart["title"], "notes": len(notes), "mode": sc.chart["mode"],
+                            "bars": f"{notes[0]['bar']}-{notes[-1]['bar']}" if notes else ""}
+            if sc.at:
+                out["chart"]["waiting_for"] = " ".join(notes[i]["n"] for i in sc.at if i < len(notes))
+            if sc.notes:
+                out["chart"]["your_notes"] = [f"note {n['at'] + 1}: {n['text']}" for n in sc.notes]
+        else:
+            out["chart"] = "none: it shows while play_score, demo or run_exercise runs"
+        return out
+
+    def _chart_note(self, at) -> int:
+        """A note of the chart on the screen: its number (1 = the first), {"bar", "beat"}, or
+        "now" (the note waited for, or the one sounding)."""
+        notes = self.screen.chart["notes"]
+        if at is None or (isinstance(at, str) and at.strip().lower() in ("now", "current")):
+            if self.screen.at:
+                return self.screen.at[0]
+            pos = self.screen.position()
+            length = self.screen.chart.get("length") or 0
+            if pos is not None and length > 0:
+                pos = max(0.0, pos) % length
+            before = [n["i"] for n in notes if pos is not None and n["t"] <= pos + 1e-6 and not n.get("ch")]
+            return before[-1] if before else 0
+        if isinstance(at, dict):
+            bar, beat = int(at.get("bar", 0)), float(at.get("beat", 1))
+            found = [n for n in notes if n["bar"] == bar and n["beat"] >= beat - 1e-6 and not n.get("ch")]
+            if not found:
+                raise TutorError(f"no note at bar {bar}, beat {beat:g} in this chart")
+            return found[0]["i"]
+        try:
+            n = int(at)
+        except (TypeError, ValueError):
+            raise TutorError('at: a note number (1 = the first), {"bar": 2, "beat": 1}, or "now"') from None
+        if not 1 <= n <= len(notes):
+            raise TutorError(f"at must be between 1 and {len(notes)}")
+        return n - 1
+
     def legend(self) -> dict:
         """What each lit colour means, for the panel on the player's screen (GET /lights): shown
         while tutor lights are on (or as set_lights `legend` says), one row per colour."""
@@ -2937,6 +3042,8 @@ class Tutor:
             if mode not in ("auto", "show", "hide"):
                 raise TutorError('legend must be "auto" (shown while keys are lit), "show" or "hide"')
             self._legend_mode = mode
+        if labels is not None or legend is not None:
+            self._screen_legend()
         # the new state is worked out first and sent as one change: clearing first and then
         # lighting would let the layout colours flash up in between
         owner = self._lights_owner
@@ -3813,11 +3920,14 @@ class Tutor:
                 if self.piano is not None and key.midi:
                     self.piano.send("/piano/voice", int(key.midi[0]), int(key.midi[1]), float(semis), float(bright))
 
+        chart_ref: dict = {}
+
         def ended(r):
             if self._lights_owner == "score" and shows:
                 self._give_back_lights()
             if self._playing and self._playing[0] is r:
                 self._playing = None
+            self.screen.end_chart(chart_ref.get("id"))
 
         if shows:
             self._lights_after = dict(self.lights.lit)
@@ -3908,6 +4018,22 @@ class Tutor:
                             "all_octaves": "each note name in every octave"}[keys]
         if planned.sections:
             told["sections"] = [f"{n}: bars {a}-{b}" if b > a else f"{n}: bar {a}" for n, a, b in planned.sections]
+        # the contour chart on the player's screen: the whole score at once, then its clock or the note waited for
+        events = []
+        for i, it in enumerate(planned.items):
+            out_of = outputs.get(it.staff, "sound")
+            if out_of == "none":
+                continue
+            rgb = colour_of(it) if out_of in ("keys", "both") else None
+            events.append((it.t, it.dur, it.pitch, it.staff, ("#%02X%02X%02X" % tuple(rgb)) if rgb else None, it.bar, it.beat + 1, i))
+        cid, chart_index = self._chart_start(piece["title"], "player" if by_player else "clock", events, planned.length, repeat,
+                                             [[n, round(at, 4)] for n, at, _ in planned.bars])
+        chart_ref["id"] = cid
+        if by_player:
+            run.on_at = lambda items: self.screen.set_at([chart_index[i] for i in items if i in chart_index])
+        else:
+            run.on_clock = lambda clock, now: self.screen.set_clock(clock.position(now), clock.rate, clock.paused_at is not None, now)
+            self.screen.set_clock(0.0, rate, False, start)
         self._playing = (run, None, told)
         run.start()
         if by_player:
@@ -3985,6 +4111,18 @@ class Tutor:
             self._activity.release()
             raise
         self._own_lights("demo")                    # the teacher's lights come back when it ends
+        # the contour chart: every step at its time (seconds), in the colours it is lit in
+        step_at, events, at = [], [], 0.0
+        for i, step in enumerate(resolved):
+            at += rest_s.get(i, 0.0)
+            step_at.append(at)
+            shown = {k.pitch: rgb for k, rgb in self._hint_colours(step, fingers, told[i], rules).items()}
+            for j, pitch in enumerate(step.pitches):
+                rgb = shown.get(pitch)
+                events.append((at, once[i], pitch, "upper", ("#%02X%02X%02X" % tuple(rgb)) if rgb else None, i + 1, 1.0, (i, j)))
+            at += once[i]
+        once_through = at + rest_s.get(len(resolved), 0.0)
+        chart_id, _ = self._chart_start("demo", "clock", events, once_through, repeat)
         ducked = self._duck_drone(True)
         dim = {kb.key(k): ROLES["next"] for step in resolved for k in step.keys} if outline else {}
         strokes: list[tuple[float, list[Key], int]] = []        # of trills that are sounding: when, keys, length in ms
@@ -4012,6 +4150,7 @@ class Tutor:
                         wait(rest_s[i])
                     keys = [kb.key(k) for k in step.keys]
                     self.lights.show({**dim, **self._hint_colours(step, fingers, told[i], rules)})
+                    self.screen.set_clock(turn * once_through + step_at[i], 1.0, False)
                     step_s = once[i]
                     if step.trill:
                         rate = trills.demo_rate(told[i].get("stroke_beats"), tempo_bpm, trill_rate)
@@ -4036,6 +4175,7 @@ class Tutor:
                 if strokes:             # a trill that lasts beyond the last step
                     wait(strokes[-1][0] - time.monotonic() + 0.01)
         finally:
+            self.screen.end_chart(chart_id)
             if ducked:
                 self._duck_drone(False)
             self._give_back_lights()
@@ -4790,6 +4930,10 @@ class Tutor:
                 key = None      # no keyboard just now; the event cannot be named
             if key is None:
                 continue
+            try:
+                self.screen.press(key.pitch, self.keyboard.tuning.name(key.pitch), ev["kind"] == "on", now)
+            except Exception:
+                pass
             with self._memory_lock:
                 if ev["kind"] == "on":
                     note = {"key": key.id, "pitch": key.pitch, "start": now, "end": None, "velocity": int(ev.get("velocity") or 0)}
@@ -4986,12 +5130,23 @@ class Tutor:
         q = self.pump.subscribe()
         hint: dict[Key, Rgb] = {}
         marks: dict[Key, Rgb] = {}
+        # the contour chart: one step after the other, at the player's pace
+        events, step_notes = [], []
+        for i, step in enumerate(resolved):
+            shown = {k.pitch: rgb for k, rgb in self._hint_colours(step, fingers, told[i], rules).items()}
+            mine = sorted(set(step.pitches)) if step.pitches else []
+            step_notes.append([(i, j) for j in range(len(mine))])
+            for j, pitch in enumerate(mine):
+                rgb = shown.get(pitch)
+                events.append((float(i), 1.0, pitch, "upper", ("#%02X%02X%02X" % tuple(rgb)) if rgb else None, i + 1, 1.0, (i, j)))
+        chart_id, chart_index = self._chart_start("exercise", "player", events, float(len(resolved)), 1)
 
         def apply(actions: list) -> None:
             nonlocal hint
             for a in actions:
                 if isinstance(a, ShowHint):
                     hint = self._hint_colours(resolved[a.step], fingers, told[a.step], rules)
+                    self.screen.set_at([chart_index[k] for k in step_notes[a.step] if k in chart_index])
                 elif isinstance(a, Mark):
                     marks[kb.key(a.key)] = ROLES["correct" if a.correct else "wrong"]
                 elif isinstance(a, Unmark):
@@ -5042,6 +5197,7 @@ class Tutor:
                 if ex.index != at:
                     tried = []      # that step is done; the next one starts fresh
         finally:
+            self.screen.end_chart(chart_id)
             self.pump.unsubscribe(q)
             self._give_back_lights()
             self._activity.release()

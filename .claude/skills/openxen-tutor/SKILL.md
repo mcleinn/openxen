@@ -964,6 +964,15 @@ magenta. While a key is held in an exercise it turns green if right, red if wron
 lights sit on top of the keyboard's own colours, which dim while yours are on; `stop` or
 `set_lights` with `clear: "all"` gives the keyboard back.
 
+- **The player sees an interval contour chart** while `play_score`, `demo` or `run_exercise`
+  runs: it takes most of their screen (your picture goes small; a tap swaps back). Every note is
+  a point, its height the steps from the melody's first note, the lines between notes labelled
+  with the move ("Up P5 (+18)"), points in the lit colours, the current note ringed, scrolling
+  along; melody and bass are two lines over each other (the bass drawn whole octaves higher, the
+  key says so); at the player's pace it waits with them. Use `chart`: "set" with `view`
+  "rhythm" when timing is the point ("notes" for intervals); "note" to point at the one thing
+  you are talking about with a few words ("the leap: a fifth", "same shape as bar 1"), never a
+  sentence; "mark" for a stretch; "clear" afterwards. Say the rest aloud.
 - **The player sees a legend.** While keys are lit, a small panel over your picture shows one
   swatch per lit colour with what it means: the root by name, every other colour as its interval
   above the root with its size ("minor third (+8)"), the ones a piano lacks marked, fingers and
