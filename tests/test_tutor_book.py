@@ -79,7 +79,7 @@ def test_the_book_is_found_by_figure_and_page_and_played_as_written(tmp_path):
             notes(on=on, off=off)
         fake.notes = logged
         out = t.play_score(id="book/3-1", tempo_bpm=240)
-        assert out["playing"] == "started" and "nearest" in out["approximated"] and out["notes"] == 10
+        assert out["playing"] == "started" and "printed note names" in out["approximated"] and out["notes"] == 10
         t._playing[0].join(10)
         assert len(sent) == 10
         a4 = t.keyboard.keys_for_pitch(4 * 31 + 23)[0]

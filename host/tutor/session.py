@@ -3841,7 +3841,9 @@ class Tutor:
             else:
                 told["expression_per_note"] = (f"{' and '.join(kinds)} on {len(voiced)} note{'s' if len(voiced) != 1 else ''}, "
                                                f"each on its own voice of the piano")
-        if written:
+        if written and piece.get("tradition") == "book":
+            told["approximated"] = f"written for the piano (12 notes per octave), played on its printed note names in {t.edo}"
+        elif written:
             told["approximated"] = f"written for {piece['tuning']} notes per octave, played on the nearest notes of {t.edo}"
         if piece.get("checked"):
             told["transcription"] = piece["checked"]["grade"]

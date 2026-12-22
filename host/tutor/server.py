@@ -233,6 +233,13 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
                 quality: str = "major", inversion: int = 1, chords: list[str] | None = None, seed: int = 0,
                 interval: str | None = None, hand: str = "right") -> str:
         """Music to teach with, ready as steps. action "overview": what there is.
+        THE JAZZ PIANO BOOK (Mark Levine; the player's copy, tradition "book"): every figure
+        note by note as printed. "search" with text "page 17" (the printed page), "3-1" (the
+        figure) or "chapter 3", or tradition "book" with text or form (exercise, voicing, lick,
+        scale, progression, tune_excerpt); "get" with its id ("book/3-1"): what it shows and
+        trains, the chords, and `as_printed` (per bar, hand, beat, length, notes; phrase = a bar
+        and phrases = how many for long figures, part upper or lower). play_score with the id
+        plays it as written.
         "search": pieces by tradition (makam, chant, jazz), mode (a makam such as Rast, or
         "mode 1"), form, level (1 easiest .. 5; gives that level and below) or text;
         easiest first. For jazz, form also finds the form of the tune ("AABA", "ABAC",
