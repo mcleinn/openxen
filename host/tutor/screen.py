@@ -19,6 +19,10 @@ Events (JSON, each with "type"):
   clock     {pos, rate, paused}       position in score seconds when sent; the page counts on
   at        {i: [...]}                the notes the player is to play next (player's pace)
   press     {p, n, on, pos}           a key pressed or let go; pos = the chart's clock then
+  played    {p, n, ok, i, dy, off, pos} a press judged against the chart (by the tutor, who knows
+            what it waited for at that moment): ok = right; i = the note it was (ok) or the
+            note expected (wrong, null when nothing was expected); dy = steps from that note;
+            off = early (-) or late (+) in score seconds (on the clock); pos = clock then
   settings  {view: notes|rhythm, show: auto|show|hide}   (melody and bass: two lines over each other)
   notes     {items: [{at, text, pin}]}  the teacher's short notes, pinned to note indices
   marks     {items: [{from, to}]}     stretches of notes the teacher points at
@@ -181,6 +185,8 @@ class Screen:
             self.at = indices
             self._send({"type": "at", "i": indices})
 
+    MATCH_S = 0.3           # on the clock: a press this close (wall seconds) to a note of the same pitch is that note
+
     def press(self, pitch: int, name: str, on: bool, when: float) -> None:
         with self._lock:
             if not self._subs:
@@ -188,6 +194,42 @@ class Screen:
             pos = self.position(when) if self.chart else None
             self._send({"type": "press", "p": pitch, "n": name, "on": on,
                         **({"pos": round(pos, 4)} if pos is not None else {})})
+            if on and pos is not None and self.chart and self.chart.get("mode") == "clock":
+                self._judge_on_clock(pitch, name, pos)
+
+    def _judge_on_clock(self, pitch: int, name: str, pos: float) -> None:
+        """A press while a chart plays on its clock: the note of that pitch nearest in time, if
+        close enough, else wrong against the note due then (shown ones first: those are the
+        player's part)."""
+        c, notes = self.clock, self.chart["notes"]
+        length = self.chart.get("length") or 0
+        here = pos % length if length > 0 and self.chart.get("repeat") != 1 and pos >= length else pos
+        window = self.MATCH_S * max(0.05, c["rate"])
+        mine = [n for n in notes if n.get("c")] or notes
+        same = [n for n in mine if n["p"] == pitch and abs(n["t"] - here) <= window]
+        if same:
+            n = min(same, key=lambda n: abs(n["t"] - here))
+            self._send({"type": "played", "p": pitch, "n": name, "ok": True, "i": n["i"], "dy": 0,
+                        "off": round(here - n["t"], 4), "pos": round(here, 4)})
+            return
+        due = [n for n in mine if abs(n["t"] - here) <= window] or [n for n in mine if n["t"] <= here + 1e-6][-1:]
+        n = min(due, key=lambda n: (abs(n["p"] - pitch), abs(n["t"] - here))) if due else None
+        self._send({"type": "played", "p": pitch, "n": name, "ok": False, "i": n["i"] if n else None,
+                    "dy": (pitch - n["p"]) if n else None, "pos": round(here, 4)})
+
+    def judged(self, pitch: int, name: str, ok: bool, index: int | None, expected: list[int] | None = None) -> None:
+        """A press judged by what waits for the player (a score at their pace, an exercise): right
+        (`index` = the note it was) or wrong (against the nearest of the notes `expected`)."""
+        with self._lock:
+            if self.chart is None:
+                return
+            notes = self.chart["notes"]
+            if ok:
+                self._send({"type": "played", "p": pitch, "n": name, "ok": True, "i": index, "dy": 0})
+                return
+            near = min((notes[i] for i in (expected or []) if i < len(notes)), key=lambda n: abs(n["p"] - pitch), default=None)
+            self._send({"type": "played", "p": pitch, "n": name, "ok": False, "i": near["i"] if near else None,
+                        "dy": (pitch - near["p"]) if near else None})
 
     # --- what the teacher sets ---
 

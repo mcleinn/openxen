@@ -4031,6 +4031,8 @@ class Tutor:
         chart_ref["id"] = cid
         if by_player:
             run.on_at = lambda items: self.screen.set_at([chart_index[i] for i in items if i in chart_index])
+            run.on_judged = lambda pitch, ok, item, expected: self.screen.judged(
+                pitch, t.name(pitch), ok, chart_index.get(item), [chart_index[i] for i in expected if i in chart_index])
         else:
             run.on_clock = lambda clock, now: self.screen.set_clock(clock.position(now), clock.rate, clock.paused_at is not None, now)
             self.screen.set_clock(0.0, rate, False, start)
@@ -5141,10 +5143,19 @@ class Tutor:
                 events.append((float(i), 1.0, pitch, "upper", ("#%02X%02X%02X" % tuple(rgb)) if rgb else None, i + 1, 1.0, (i, j)))
         chart_id, chart_index = self._chart_start("exercise", "player", events, float(len(resolved)), 1)
 
+        here = {"step": 0}
+
         def apply(actions: list) -> None:
             nonlocal hint
             for a in actions:
+                if isinstance(a, Mark):         # the player's screen: right or wrong, against this step's notes
+                    pitch = kb.key(a.key).pitch
+                    mine = sorted(set(resolved[here["step"]].pitches)) if resolved[here["step"]].pitches else []
+                    idx = [chart_index[k] for k in step_notes[here["step"]] if k in chart_index]
+                    hit = next((chart_index.get((here["step"], j)) for j, p in enumerate(mine) if p == pitch), None)
+                    self.screen.judged(pitch, t.name(pitch), bool(a.correct) and hit is not None, hit, idx)
                 if isinstance(a, ShowHint):
+                    here["step"] = a.step
                     hint = self._hint_colours(resolved[a.step], fingers, told[a.step], rules)
                     self.screen.set_at([chart_index[k] for k in step_notes[a.step] if k in chart_index])
                 elif isinstance(a, Mark):

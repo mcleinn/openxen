@@ -895,6 +895,14 @@ class Follow(threading.Thread):
         self._relight = False
         self._state = self._fresh()
         self.on_at = None               # on_at(plan item indices): the notes the player is to play next
+        self.on_judged = None           # on_judged(pitch, ok, item or None, expected items): each key, right or wrong
+
+    def _judge(self, pitch: int, ok: bool, item, expected: list) -> None:
+        if self.on_judged:
+            try:
+                self.on_judged(pitch, ok, item, expected)
+            except Exception:
+                pass
 
     def _tell_at(self) -> None:
         """The notes waited for now: the next of the bar in sequence, else all not yet played."""
@@ -977,14 +985,18 @@ class Follow(threading.Thread):
             hit = [i for g in groups for i in g if i not in st["matched"] and pitch in self.ok[i]]
             if hit:
                 st["matched"].update(i for g in groups for i in g if pitch in self.ok[i])
+                self._judge(pitch, True, hit[0], [])
             elif not any(pitch in self.ok[i] for g in groups for i in g):
                 st["extra"] += 1
+                self._judge(pitch, False, None, [i for g in groups for i in g if i not in st["matched"]])
             return len(st["matched"]) == sum(len(g) for g in groups)
         g = groups[st["onset"]]
         hit = next((i for i in g if i not in st["matched"] and pitch in self.ok[i]), None)
         if hit is None:
             st["extra"] += 1
+            self._judge(pitch, False, None, [i for i in g if i not in st["matched"]])
             return False
+        self._judge(pitch, True, hit, [])
         st["matched"].add(hit)
         if len(st["matched"]) == len(g):
             st["onset"] += 1

@@ -972,7 +972,11 @@ lights sit on top of the keyboard's own colours, which dim while yours are on; `
   key says so); at the player's pace it waits with them. Use `chart`: "set" with `view`
   "rhythm" when timing is the point ("notes" for intervals); "note" to point at the one thing
   you are talking about with a few words ("the leap: a fifth", "same shape as bar 1"), never a
-  sentence; "mark" for a stretch; "clear" afterwards. Say the rest aloud.
+  sentence; "mark" for a stretch; "clear" afterwards. Say the rest aloud. The player's own
+  keys appear on it as they play: a right note gets a white ring, a wrong one a red cross at
+  the height played with its distance in steps ("−3"), early or late as a short line in the
+  rhythm view; the legend of the lit colours runs along its top. So point at what they can
+  see ("the cross below the blue one: three steps too low"), and keep talking short.
 - **The player sees a legend.** While keys are lit, a small panel over your picture shows one
   swatch per lit colour with what it means: the root by name, every other colour as its interval
   above the root with its size ("minor third (+8)"), the ones a piano lacks marked, fingers and

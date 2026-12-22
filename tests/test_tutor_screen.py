@@ -185,3 +185,58 @@ def test_the_stream_is_served_as_server_sent_events_behind_the_token(setup):
     assert sent[0]["status"] == 200 and (b"content-type", b"text/event-stream") in sent[0]["headers"]
     events = [json.loads(m["body"][6:]) for m in sent[1:] if m.get("body", b"").startswith(b"data: ")]
     assert [e["type"] for e in events][:2] == ["settings", "legend"]
+
+
+# --- the player's notes on the chart, judged by the tutor ---
+
+def played_events(q, n, timeout=2.0):
+    out, end = [], time.monotonic() + timeout
+    while len(out) < n and time.monotonic() < end:
+        try:
+            ev = q.get(timeout=0.05)
+        except queue.Empty:
+            continue
+        if ev["type"] == "played":
+            out.append(ev)
+    return out
+
+
+def test_at_the_players_pace_each_key_is_judged_against_the_note_waited_for(setup):
+    t, fake, q = setup
+    t.play_score(score={"rh": [{"note": "C4"}, {"note": "E4"}, {"note": "G4"}]}, advance="player")
+    drain(q, until="at")
+    press(t, fake, "C4")
+    press(t, fake, "D4")            # wrong: E4 was waited for, two notes... five steps lower
+    press(t, fake, "E4")
+    got = played_events(q, 3)
+    assert [(e["n"], e["ok"], e["i"], e["dy"]) for e in got] == [("C4", True, 0, 0), ("D4", False, 1, -5), ("E4", True, 1, 0)]
+
+
+def test_on_the_clock_a_key_is_the_note_of_its_pitch_near_in_time(setup):
+    t, fake, q = setup
+    t.play_score(score={"tempo_bpm": 60, "rh": [{"note": "C4"}, {"note": "E4"}, {"note": "G4"}]}, output="keys")
+    drain(q, until="clock")
+    time.sleep(0.35)                # the clock starts 0.3 s after the call
+    press(t, fake, "C4")
+    time.sleep(0.9)                 # now E4 is due
+    press(t, fake, "F4")
+    got = played_events(q, 2)
+    assert got[0]["ok"] is True and got[0]["i"] == 0 and abs(got[0]["off"]) < 0.25
+    assert got[1]["ok"] is False and got[1]["i"] == 1 and got[1]["dy"] == 3 and got[1]["pos"] > 0.9
+    t.play_score("stop")
+
+
+def test_in_an_exercise_wrong_keys_are_marked_against_the_step(setup):
+    import threading
+    t, fake, q = setup
+
+    def player():
+        time.sleep(0.4)
+        for name in ("D4", "C4", "E4"):
+            press(t, fake, name)
+            time.sleep(0.15)
+    threading.Thread(target=player, daemon=True).start()
+    out = t.run_exercise([{"note": "C4"}, {"note": "E4"}], hints="always", timeout_s=6, pause_s=0)
+    assert out["outcome"] == "finished"
+    got = [e for e in drain(q) if e["type"] == "played"]
+    assert [(e["n"], e["ok"], e["dy"]) for e in got] == [("D4", False, 5), ("C4", True, 0), ("E4", True, 0)]
