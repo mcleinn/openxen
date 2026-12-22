@@ -343,7 +343,7 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
 
     @server.tool()
     def set_lights(lights: list[dict] | None = None, clear: list[str] | str | None = None, colors: dict | str | None = None,
-                   keys: str = "same_note") -> str:
+                   keys: str = "same_note", labels: dict | str | None = None, legend: str | None = None) -> str:
         """Light keys, switch lights off, give notes colours of their own; without arguments:
         what is lit now. `lights`: [{"key": id} or {"note": "E4"}, plus "role" (target, next,
         root, lh, rh, finger1..finger5, correct, wrong) or "color" (a name: white, dim white,
@@ -358,8 +358,17 @@ def build_server(tutor: Tutor, log: CallLog | None = None, studio: Studio | None
         A light without role or color takes its rule's colour. The result names what is lit
         by colour ("lit": {"orange": ["C4"], "yellow": ["vE4 (2 keys)"]}): say only what it
         says. While a demo, exercise or improvisation runs it lights the keys itself; your
-        lights are kept and come back when it ends."""
-        return guard(tutor.set_lights, lights, clear, colors, keys)
+        lights are kept and come back when it ends.
+        LEGEND: while keys are lit the player's screen shows one swatch per lit colour with what
+        it means, pre-filled from the tuning (the root by name, every other colour as its
+        interval above the root and its size, "+8"; fingers, "comes next", right and wrong by
+        their job). `labels` {"yellow": "the in-between third"} gives a colour your own meaning
+        instead ("" removes one, "reset" all); a colour rule can carry one too: colors {"vE":
+        {"color": "yellow", "label": "the in-between third"}} (every tool's `colors` takes that).
+        Give labels in the same call as the lights, so the player never sees another meaning
+        first. `legend` "auto" (shown while keys are lit, default), "hide", "show". The result's
+        `legend` says what the player sees; you need not list the colours aloud."""
+        return guard(tutor.set_lights, lights, clear, colors, keys, labels, legend)
 
     @server.tool()
     async def demo(ctx: Context, steps: list[dict], tempo_bpm: float = 60, beats_per_step: float = 2,
@@ -730,8 +739,29 @@ def build_app(tutor: Tutor, host: str, token: str | None, log: CallLog | None = 
     # Host-header checking guards browsers against DNS rebinding on localhost. Clients on
     # the local network address this machine by many names; there the token is the guard.
     security = None if local else TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    app = build_server(tutor, log, studio, meter, recording).streamable_http_app(host=host, transport_security=security)
+    app = LightsLegend(build_server(tutor, log, studio, meter, recording).streamable_http_app(host=host, transport_security=security), tutor)
     return BearerToken(app, token) if token else app
+
+
+class LightsLegend:
+    """ASGI wrapper: `GET /lights` answers what each lit colour means (Tutor.legend), for the
+    panel on the player's screen; everything else goes to the MCP app."""
+
+    def __init__(self, app, tutor: Tutor):
+        self.app, self.tutor = app, tutor
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("path") == "/lights" and scope.get("method") == "GET":
+            try:
+                body = json.dumps(self.tutor.legend(), ensure_ascii=False).encode()
+                status = 200
+            except Exception as e:      # noqa: BLE001 - the panel just stays as it was
+                body, status = json.dumps({"error": str(e)}).encode(), 500
+            await send({"type": "http.response.start", "status": status,
+                        "headers": [(b"content-type", b"application/json"), (b"cache-control", b"no-store")]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
 
 
 def parse_tilt(text: str) -> float:

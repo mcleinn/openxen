@@ -653,3 +653,27 @@ def test_will_not_listen_on_the_network_without_a_token(monkeypatch, capsys):
 def test_tilt_option():
     assert tutor_server.parse_tilt("lumatone") == pytest.approx(16.1, abs=0.05)
     assert tutor_server.parse_tilt("-5.5") == -5.5
+
+
+def test_the_lights_legend_is_served_behind_the_token(tutor):
+    app = tutor_server.build_app(tutor, "0.0.0.0", "tok")
+    tutor.set_lights([{"note": "C4", "role": "root", "keys": "exact"}])
+    sent = []
+
+    def get(path, headers):
+        sent.clear()
+
+        async def go():
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+            await app({"type": "http", "method": "GET", "path": path, "headers": headers}, receive, send)
+        anyio.run(go)
+        status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert get("/lights", [])[0] == 401
+    status, body = get("/lights", [(b"authorization", b"Bearer tok")])
+    out = json.loads(body)
+    assert status == 200 and out["show"] is True and out["rows"][0]["meaning"] == "root: C"

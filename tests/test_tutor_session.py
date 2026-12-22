@@ -289,6 +289,7 @@ def test_find_shape(tutor):
 def test_lights_clear_one_key_only(tutor, fake):
     c, e, g = chord_keys(tutor, "C4")
     out = tutor.set_lights([{"key": c, "role": "root"}, {"key": e}, {"key": g, "color": "#102030"}])
+    assert out.pop("legend") == {"orange": "root: C", "white": "major third (+10)", "#102030": "perfect fifth (+18)"}
     assert out == {"lit": {"orange": ["C4"], "white": ["E4"], "#102030": ["G4"]}, "keys": sorted([c, e, g]), "count": 3}
     assert fake.overlay_state == {address(tutor, c): ROLES["root"], address(tutor, e): ROLES["target"], address(tutor, g): (16, 32, 48)}
     assert fake.dim_base == DIM_BASE

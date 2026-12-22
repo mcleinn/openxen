@@ -221,6 +221,9 @@ class Tutor:
         # the teacher's colours for notes ("C", "vE4") and roles ("root", "other"), honoured by
         # every tool that lights notes until changed (set_lights colors)
         self._colour_rules: dict[str, Rgb] = {}
+        self._legend_labels: dict[Rgb, str] = {}    # the teacher's own meaning of a colour (set_lights labels)
+        self._legend_fingers = False                # the lit keys are in their fingers' colours
+        self._legend_mode = "auto"                  # the legend on the player's screen: auto | show | hide
         # while a demo, exercise or improvisation lights the keys itself: which, and the teacher's
         # lights that come back when it ends (set_lights meanwhile changes these)
         self._lights_owner: str | None = None
@@ -2812,11 +2815,49 @@ class Tutor:
                 self.keyboard.tuning.parse(name)        # a note of this tuning (an error says why not)
             else:
                 name = name.lower()
+            label = None
+            if isinstance(colour, dict):            # {"color": "yellow", "label": "the in-between third"}
+                label, colour = colour.get("label"), colour.get("color") or colour.get("colour")
             if colour is None or str(colour).strip().lower() in ("none", "off", ""):
                 rules.pop(name, None)
             else:
                 rules[name] = self._rgb(colour)
+                if label:
+                    self._legend_labels[rules[name]] = str(label).strip()
         self._colour_rules = rules
+
+    def _set_labels(self, labels) -> None:
+        """`labels`: {colour: what it means}, shown in the legend instead of the pre-filled
+        meaning; "" or "none" removes one, the word "reset" all."""
+        if isinstance(labels, str):
+            if labels.strip().lower() != "reset":
+                raise TutorError('labels must be {colour: meaning} or "reset"')
+            self._legend_labels = {}
+            return
+        if not isinstance(labels, dict):
+            raise TutorError('labels must be {colour: meaning}, e.g. {"yellow": "the in-between third"}, or "reset"')
+        for colour, text in labels.items():
+            rgb = self._rgb(colour)
+            if text is None or str(text).strip().lower() in ("", "none", "off"):
+                self._legend_labels.pop(rgb, None)
+            else:
+                self._legend_labels[rgb] = str(text).strip()
+
+    def legend(self) -> dict:
+        """What each lit colour means, for the panel on the player's screen (GET /lights): shown
+        while tutor lights are on (or as set_lights `legend` says), one row per colour."""
+        from . import legend as legend_mod
+        fixed = {ROLES["next"]: "comes next", ROLES["correct"]: "right (while you hold it)", ROLES["wrong"]: "wrong (while you hold it)"}
+        if self._legend_fingers:
+            fixed.update({ROLES[f"finger{n}"]: word for n, word in
+                          ((1, "thumb"), (2, "index finger"), (3, "middle finger"), (4, "ring finger"), (5, "little finger"))})
+        roots = {ROLES["root"]} | ({self._colour_rules["root"]} if "root" in self._colour_rules else set())
+        lit = dict(self.lights.lit)
+        rows = legend_mod.build(self.keyboard, lit, roots, fixed, dict(self._legend_labels)) if lit else []
+        for r in rows:
+            r["name"] = colour_name(tuple(int(r["color"][i:i + 2], 16) for i in (1, 3, 5)))
+        show = self._legend_mode == "show" or (self._legend_mode == "auto" and bool(rows))
+        return {"show": show and bool(rows), "rows": rows}
 
     def _rules_with(self, colors=None) -> dict[str, Rgb]:
         """The standing rules, with a call's own `colors` over them (for that call only)."""
@@ -2880,7 +2921,7 @@ class Tutor:
         return {name: colour_name(rgb) for name, rgb in rules.items()}
 
     def set_lights(self, lights: list[dict] | None = None, clear: list[str] | str | None = None, colors=None,
-                   keys: str = "same_note") -> dict:
+                   keys: str = "same_note", labels=None, legend: str | None = None) -> dict:
         """`lights`: [{key or note, role or color}]; `clear`: "all" or key ids; `colors`: the
         standing colour rules; `keys`: which keys a note stands on. Without arguments: what is lit."""
         kb = self.keyboard
@@ -2889,6 +2930,13 @@ class Tutor:
             raise TutorError(f"keys must be one of: {', '.join(self.KEY_CHOICES)}")
         if colors is not None:
             self._set_colour_rules(colors)
+        if labels is not None:          # before the lights: the legend never shows another meaning first
+            self._set_labels(labels)
+        if legend is not None:
+            mode = str(legend).strip().lower()
+            if mode not in ("auto", "show", "hide"):
+                raise TutorError('legend must be "auto" (shown while keys are lit), "show" or "hide"')
+            self._legend_mode = mode
         # the new state is worked out first and sent as one change: clearing first and then
         # lighting would let the layout colours flash up in between
         owner = self._lights_owner
@@ -2920,6 +2968,11 @@ class Tutor:
             out = {"lit": self._lit_words(), "keys": sorted(self.lights.lit), "count": len(self.lights.lit)}
         if self._colour_rules:
             out["colour_rules"] = self._rules_words()
+        shown = self.legend()
+        if shown["show"]:
+            out["legend"] = {r["name"]: r["meaning"] for r in shown["rows"]}
+        elif self._legend_mode == "hide":
+            out["legend"] = "hidden"
         if self.practice:
             out["practice_mode"] = "No real keyboard is attached: the player sees none of these lights."
         return out
@@ -3139,6 +3192,7 @@ class Tutor:
         kb = self.keyboard
         keys = [kb.key(k) for k in step.keys]
         by_finger = {k["key"]: k["finger"] for k in (info or {}).get("keys", []) if "finger" in k}
+        self._legend_fingers = bool(fingers and by_finger)
         if fingers and by_finger:
             return {k: ROLES[f"finger{by_finger[k.id]}"] if k.id in by_finger else ROLES["target"] for k in keys}
         roots = {k["key"] for k in (info or {}).get("keys", []) if k.get("role") == "root"}
@@ -3156,6 +3210,7 @@ class Tutor:
         self.lights.hold(True)          # no flash of the layout colours between its steps
 
     def _give_back_lights(self) -> None:
+        self._legend_fingers = False
         after, self._lights_after, self._lights_owner = self._lights_after, {}, None
         self.lights.restore(after)
         self.lights.hold(False)
