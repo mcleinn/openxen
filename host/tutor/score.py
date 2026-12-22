@@ -462,12 +462,13 @@ class Plan:
 
 
 def plan(piece: dict, kb, from_bar: int, to_bar: int, part: str, here, shift: int, keys: str, voices_out: dict[str, str],
-         pressure=None) -> Plan:
+         pressure=None, alter=None) -> Plan:
     """The notes of bars `from_bar`..`to_bar` as items in score seconds at the piece's own tempo
     (loudness, ritardandi and fermatas as `Performance` reads the marks). `here` carries a step of
     the piece's tuning to the keyboard's, `shift` moves the whole piece; single notes without a
     key go to the nearest octave that has one. `keys`: exact | same_note | all_octaves.
-    `pressure`: a shape for every note that has none of its own."""
+    `pressure`: a shape for every note that has none of its own. `alter(bar, beat, staff, step,
+    pitch) -> pitch`: chosen notes changed (play_score alter), before a key is looked for."""
     beat_q = float(piece.get("beat_quarters") or 1.0)
     t = kb.tuning
     bars = piece["score"]
@@ -497,6 +498,8 @@ def plan(piece: dict, kb, from_bar: int, to_bar: int, part: str, here, shift: in
                 velocity = own.get("velocity") or perform.velocity(bar, beat, staff) or (84 if staff == "upper" else 68)
                 for step in steps:
                     pitch = here(step) + shift
+                    if alter is not None:
+                        pitch = alter(bar["n"], float(beat), staff, step, pitch)
                     if not kb.keys_for_pitch(pitch):
                         near = next((pitch + k * t.edo for k in (-1, 1, -2, 2, -3, 3) if kb.keys_for_pitch(pitch + k * t.edo)), None)
                         if near is None:

@@ -42,7 +42,7 @@ from .osc import Sender
 from .player import Player
 from .wiki import Wiki
 from .engine import Exercise, Finished, Mark, Press, ShowHint, Step, StepDone, Unmark
-from .theory import CHORDS, SCALES, Chord, tuning_for
+from .theory import CHORDS, SCALES, Chord, TheoryError, tuning_for
 from .xt import EventPump, XentoolError
 
 Rgb = tuple[int, int, int]
@@ -2401,6 +2401,76 @@ class Tutor:
             step["with"] = [t.label(p) for p in with_pitches]
         return step
 
+    BOOK_FIGURE = re.compile(r"^\s*(?:fig(?:ure)?\.?\s*)?(p?\d+)\s*[-.]\s*(\d+)\s*$", re.I)
+    BOOK_PAGE = re.compile(r"^\s*(?:page|p\.|seite|s\.)\s*(\d+)\s*$", re.I)
+
+    def _book_search(self, tradition, text, form, level, limit) -> dict | None:
+        """The book's figures by figure number ("3-1", "figure 3-1"), printed page ("page 17"),
+        chapter ("chapter 3"), kind (form = exercise, voicing ...) or text; in the book's order."""
+        txt = (text or "").strip()
+        fig, page, chap = self.BOOK_FIGURE.match(txt), self.BOOK_PAGE.match(txt), re.match(r"^\s*(?:chapter|kapitel)\s*(\d+)\s*$", txt, re.I)
+        if tradition != "book" and not (tradition is None and (fig or page) and txt):
+            return None
+        found = [e for e in self.music.index if e["tradition"] == "book"]
+        if not found:
+            return {"matches": 0, "note": "the book is not installed (python -m tutor.library_build with reference/jazz_piano_book/data)"}
+        if fig:
+            want = f"{fig.group(1).lower()}-{fig.group(2)}"
+            found = [e for e in found if e.get("figure") == want]
+        elif page:
+            n = int(page.group(1))
+            found = [e for e in found if e.get("page") == n] or [e for e in found if abs(e.get("page", -99) - n) <= 1]
+        elif chap:
+            found = [e for e in found if e.get("chapter") == int(chap.group(1))]
+        elif txt:
+            want = lib._plain(txt)
+            found = [e for e in found if want in lib._plain(" ".join((e["title"], e["form"], e.get("composer", ""))))]
+        if form:
+            want_kind = lib._plain(form)
+            found = [e for e in found if want_kind in lib._plain(e.get("kind", "") + " " + e["form"])]
+        if level:
+            found = [e for e in found if e["level"] <= level]
+        found.sort(key=lambda e: (e.get("page", 0), e["id"]))
+        shown = found[:max(1, min(limit or 10, 40))]
+        return {"matches": len(found), "figures": [{"id": e["id"], "title": e["title"], "page": e.get("page"), "what": e["form"],
+                                                    "bars": e.get("bars")} for e in shown],
+                "note": "in the book's order; get with the id gives the figure note by note as printed, play_score with the id plays it"
+                        + ("; narrow the search for others" if len(found) > len(shown) else "")}
+
+    def _book_figure(self, piece: dict, first: int | None, count: int, part: str) -> dict:
+        """A figure of the book: what it is for, its chords and its notes as printed, bar by bar."""
+        b = piece["book"]
+        t = self.keyboard.tuning
+        bars = b["written"]
+        if first is not None:
+            if not 1 <= first <= len(bars):
+                raise TutorError(f"phrase (the bar) must be between 1 and {len(bars)}")
+            bars = bars[first - 1:first - 1 + max(1, min(count, 8))]
+        elif len(bars) > 12:
+            bars = bars[:12]
+        hand = {"upper": "right", "lower": "left"}.get(part)
+        if hand:
+            bars = [{**bar, "notes": [n for n in bar["notes"] if n["hand"] == hand]} for bar in bars]
+        out = {"id": piece["id"], "title": piece["title"], "source": piece["source"], "page": b["page"],
+               "chapter": b["chapter"], "kind": b["kind"], "shows": b["shows"], "trains": b["trains"]}
+        for k in ("practise", "hands", "tune", "key", "chords", "remarks"):
+            if b.get(k):
+                out[k] = b[k]
+        if b.get("on_this_page"):
+            out["the_book_says_on_this_page"] = b["on_this_page"]
+        out["bars"] = len(b["written"])
+        out["as_printed"] = bars
+        if len(bars) < len(b["written"]) and first is None:
+            out["more"] = f"bars 1-{len(bars)} of {len(b['written'])}; get with phrase = a bar number and phrases = how many for the rest"
+        if t.edo != 12:
+            out["on_this_keyboard"] = (f"written for the piano (12 notes per octave); play_score plays it on the nearest notes of {t.edo}, "
+                                       "which for this music are the plain note names. Adapting it to this tuning means changing chosen "
+                                       "notes of the figure (a neutral third, a harmonic seventh), keeping melody and rhythm.")
+        out["how"] = ("This is the figure exactly as printed: teach it as written, melody and voicings in both hands with its rhythm, "
+                      "never as block chords of its symbols. play_score with this id plays it (output sound, keys to show it, "
+                      "advance player to go at the player's pace; part = upper or lower for one hand).")
+        return out
+
     def _library_overview(self) -> dict:
         t = self.keyboard.tuning
         counts = self.music.counts()
@@ -2413,12 +2483,15 @@ class Tutor:
                      "chant": "Gregorian chant: one voice, no metre, built on pure fifths; playable in any tuning, exact in 53; over a drone on the final",
                      "composition": "pieces composed for a particular tuning, in two staves, bar by bar (get with phrase = bar number, "
                                     "part = upper, lower or both)",
+                     "book": "The Jazz Piano Book (Mark Levine): every figure of the owner's copy, note by note in both hands as printed "
+                             "(melody, voicings, rhythm, chord symbols), with what it shows and trains; search by figure (\"3-1\"), "
+                             "page (\"page 17\", the printed page number), chapter or text; play_score plays a figure as written",
                      "jazz": "jazz standards: the chord changes of about 1,400 tunes (form 'Medium Swing', 'Ballad', ...), and about 500 older "
                              "songs as lead sheets with melody (form 'lead sheet'); chords are spelled for the current tuning"}
             out["pieces"] = {
                 trad: {"what": words.get(trad, trad), "pieces_by_level": {str(k): v for k, v in sorted(levels.items())},
                        "playable_now": (t.edo == 53 if trad == "makam" else "in the tuning each was written for, or with nearest=true"
-                                        if trad == "composition" else True),
+                                        if trad == "composition" else "yes, on the nearest notes (written for the piano)" if trad == "book" else True),
                        "most_common": [f"{m} ({n})" for m, n in self.music.modes(trad, 10)]}
                 for trad, levels in counts.items()}
         out["ragas"] = {"what": "raga outlines (scale, ascent, descent, characteristic phrase, drone) as a model on the nearest steps of the "
@@ -2453,6 +2526,9 @@ class Tutor:
             return self._library_overview()
 
         if action == "search":
+            book = self._book_search(tradition, text, form, level, limit)
+            if book is not None:
+                return book
             found = self.music.search(tradition, mode, form, level, text, bars=bars)
             if tradition == "makam" and t.edo != 53:
                 return {"matches": len(found), "note": "Makam pieces are written in 53 steps per octave; switch the tuning to 53 to play them."}
@@ -2470,6 +2546,8 @@ class Tutor:
             piece = self.music.piece(id)
             if piece is None:
                 raise TutorError(f"there is no piece '{id}' in the library; ids come from action search")
+            if piece["tradition"] == "book":
+                return self._book_figure(piece, phrase, phrases, part)
             if piece["tuning"] and piece["tuning"] != t.edo and not nearest:
                 raise TutorError(f"this piece is written in {piece['tuning']} steps per octave and the keyboard is in {t.edo}. "
                                  f"Switch with tuning to {piece['tuning']}, or ask again with nearest=true to play it here on the "
@@ -3173,7 +3251,7 @@ class Tutor:
                    follow: str | None = None, over_beats: float = 0.0, lead_beats: float = 0.0, repeat: int = 1,
                    nearest: bool = False, octave: int | None = None, colors: dict | None = None,
                    voice_colors: dict | None = None, bar: int | None = None, pressure=None, level: str = "beginner",
-                   advance: str = "clock", done_when: str = "sequence") -> dict:
+                   advance: str = "clock", done_when: str = "sequence", alter: dict | None = None) -> dict:
         """Play a score on one master clock: a library composition (`id`), a score the teacher
         writes (`score`, see score.py) or saved (`name`), sounded, shown as key presses, or both.
         start | stop | status | tempo | pause | resume | jump | colors | save | list | show | delete."""
@@ -3220,7 +3298,7 @@ class Tutor:
                 raise TutorError(f"nothing is playing to {action}; start a score first")
             return self._score_control(run, action, speed, tempo_bpm, over_beats, bar, section, colors, voice_colors)
         return self._score_start(id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
-                                 lead_beats, repeat, nearest, octave, colors, voice_colors, pressure, advance, done_when)
+                                 lead_beats, repeat, nearest, octave, colors, voice_colors, pressure, advance, done_when, alter)
 
     def _score_check(self, run, level: str) -> dict:
         """The player's playing against what the score showed or sounded, in its most recent pass
@@ -3302,6 +3380,130 @@ class Tutor:
         out["what_now"] = ("Tell the player in plain words how it went: the notes, then the time, then the loudness if marked; one "
                            "or two things, then what to do next (slower with play_score tempo, a section again with jump).")
         return out
+
+    ALTER_ROLES = {"dominant_seventh": "dominant_seventh", "dominant seventh": "dominant_seventh", "7th of dominants": "dominant_seventh",
+                   "seventh of the dominant": "dominant_seventh", "third": "third", "3rd": "third", "thirds": "third",
+                   "seventh": "seventh", "7th": "seventh", "sevenths": "seventh"}
+
+    def _note_changer(self, piece: dict, alter: dict | None):
+        """How the notes of a written piece land on this tuning, note by note: a book figure on the
+        names as printed (C# and Db are different keys in 31); then `alter`: chosen notes changed,
+        by name ({"B": "vB"}: every B; {"B4": "vB4"}: that note) or by their place in the chord
+        symbol above them ({"dominant_seventh": "harmonic"}, {"third": "neutral"}, {"seventh":
+        "neutral"}). Returns (function for score.plan or None, function giving what to tell)."""
+        t = self.keyboard.tuning
+        edo = t.edo
+        spelled = {}
+        if piece.get("tradition") == "book" and edo != 12:
+            for bar in piece["score"]:
+                for staff, per_event in (bar.get("spelled") or {}).items():
+                    for (beat, _, _), names in zip(bar["staves"].get(staff, []), per_event):
+                        for step, name in names.items():
+                            spelled[(bar["n"], staff, round(float(beat), 3), int(step))] = name
+        by_pc: dict[int, int] = {}
+        exact: dict[int, int] = {}
+        roles: dict[str, str] = {}
+        words: list[str] = []
+        for k, v in (alter or {}).items():
+            key, value = str(k).strip(), str(v).strip()
+            role = self.ALTER_ROLES.get(key.lower().replace("_", " ")) or self.ALTER_ROLES.get(key.lower())
+            if role:
+                want = value.lower()
+                if (role, want) not in (("dominant_seventh", "harmonic"), ("third", "neutral"), ("seventh", "neutral")):
+                    raise TutorError('alter by role: {"dominant_seventh": "harmonic"}, {"third": "neutral"} or {"seventh": "neutral"}')
+                roles[role] = want
+                continue
+            try:
+                src, src_oct = t.parse(key)
+                dst, dst_oct = t.parse(value)
+            except TheoryError as e:
+                raise TutorError(f"alter: {e}") from None
+            if src_oct:
+                exact[src] = dst if dst_oct else src + ((dst - src + edo // 2) % edo - edo // 2)
+            else:
+                by_pc[src % edo] = (dst - src + edo // 2) % edo - edo // 2
+            words.append(f"{key} as {value}")
+        if roles and not any(bar.get("chords") for bar in piece["score"]):
+            raise TutorError("alter by chord role needs chord symbols in the piece (book figures have them); change notes by name instead")
+
+        def size(a: str, b: str) -> int:
+            return (t.parse(b)[0] - t.parse(a)[0]) % edo
+        m3, M3, m7, M7 = size("C", "Eb"), size("C", "E"), size("C", "Bb"), size("C", "B")
+        if roles.get("third") and (M3 - m3) % 2:
+            raise TutorError(f"this tuning has no third halfway between minor and major ({edo} steps per octave)")
+        if roles.get("seventh") and (M7 - m7) % 2:
+            raise TutorError(f"this tuning has no seventh halfway between minor and major ({edo} steps per octave)")
+        harm = t.steps_for(7 / 4)
+        if roles.get("dominant_seventh") and harm == m7:
+            raise TutorError(f"in {edo} steps per octave the harmonic seventh is the ordinary one")
+        timeline = []
+        for bar in piece["score"]:
+            for beat, symbol in bar.get("chords") or []:
+                parsed = lib.chord_from_symbol(symbol.replace("Δ", "maj"))
+                root = t.parse_safe(parsed[0]) if parsed else None
+                if root is not None:
+                    timeline.append(((bar["n"], float(beat)), root % edo, parsed[2], symbol))
+        counts: dict[str, int] = {}
+
+        def chord_at(n: int, beat: float):
+            here = None
+            for when, root, family, symbol in timeline:
+                if when <= (n, beat + 1e-6):
+                    here = (root, family, symbol)
+                else:
+                    break
+            return here
+
+        twelve = tuning_for(12)
+
+        def count(what: str) -> None:
+            counts[what] = counts.get(what, 0) + 1
+
+        def change(n, beat, staff, step, pitch):
+            name = spelled.get((n, staff, round(beat, 3), step))
+            if name:
+                p = t.parse_safe(name)
+                if p is not None:           # the printed name, moved as the whole piece is moved
+                    pitch = p + (pitch - t.retuned_from(twelve, step)[0])
+            if pitch in exact:
+                count(f"{t.name(pitch)} as {t.name(exact[pitch])}")
+                return exact[pitch]
+            if pitch % edo in by_pc:
+                new = pitch + by_pc[pitch % edo]
+                count(f"{t.name(pitch).rstrip('0123456789-')} as {t.name(new).rstrip('0123456789-')}")
+                return new
+            if roles:
+                chord = chord_at(n, beat)
+                if chord:
+                    root, family, symbol = chord
+                    iv = (pitch - root) % edo
+                    new = None
+                    if roles.get("dominant_seventh") and family == "dominant" and iv == m7:
+                        new, what = pitch + harm - m7, "the seventh of dominant chords as the harmonic seventh (7/4)"
+                    elif roles.get("seventh") and iv in (m7, M7) and not (family == "dominant" and roles.get("dominant_seventh")):
+                        new, what = pitch + (m7 + M7) // 2 - iv, "sevenths as neutral sevenths"
+                    elif roles.get("third") and iv in (m3, M3) and family in ("major", "minor", "dominant"):
+                        new, what = pitch + (m3 + M3) // 2 - iv, "thirds of the chords as neutral thirds"
+                    if new is not None:
+                        count(what)
+                        return new
+            return pitch
+
+        def told(planned) -> dict:
+            out = {}
+            if spelled:
+                out["spelling"] = "each note on its name as printed (C# and Db are different keys here)"
+            if alter:
+                out["altered"] = ({k: f"{v} note{'s' if v != 1 else ''}" for k, v in counts.items()}
+                                  or {"nothing": "no note of these bars matched"})
+                if words:
+                    out["altered_by_name"] = ", ".join(words)
+                out["compare"] = "play it once without alter, then with, so the player hears the difference"
+            return out
+
+        if not spelled and not alter:
+            return None, lambda planned: {}
+        return change, told
 
     def _score_where(self, run) -> dict:
         info = run.info
@@ -3417,7 +3619,7 @@ class Tutor:
 
     def _score_start(self, id, score, name, from_bar, to_bar, section, part, output, keys, speed, tempo_bpm, follow,
                      lead_beats, repeat, nearest, octave, colors, voice_colors, pressure=None, advance="clock",
-                     done_when="sequence") -> dict:
+                     done_when="sequence", alter=None) -> dict:
         self._need_player("play_score")
         advance = (advance or "clock").strip().lower()
         if advance not in ("clock", "player"):
@@ -3453,6 +3655,8 @@ class Tutor:
         kb = self.keyboard
         t = kb.tuning
         bars = piece["score"]
+        if piece.get("tradition") == "book":
+            nearest = True              # piano music: the nearest notes are its plain note names
         if piece["tuning"] != t.edo and not nearest:
             raise TutorError(f"this piece is written in {piece['tuning']} notes per octave and the keyboard is in {t.edo}. Switch with tuning to "
                              f"{piece['tuning']}, or ask again with nearest=true to hear it on the nearest notes here (an approximation).")
@@ -3494,7 +3698,8 @@ class Tutor:
         try:
             if pressure is not None:
                 score_mod.pressure_points(pressure, 1.0)        # checked before anything plays
-            planned = score_mod.plan(piece, kb, from_bar, to_bar, part, here, shift, keys, outputs, pressure)
+            changer, changed_told = self._note_changer(piece, alter)
+            planned = score_mod.plan(piece, kb, from_bar, to_bar, part, here, shift, keys, outputs, pressure, changer)
         except score_mod.ScoreError as e:
             raise TutorError(str(e)) from None
         if not planned.items:
@@ -3620,6 +3825,7 @@ class Tutor:
         if shift:
             told["moved"] = f"the whole piece {self._shift_words(shift)} to fit the keyboard"
         told.update(planned.told)
+        told.update(changed_told(planned))
         shaped = sum(1 for it in planned.items if it.pressure and outputs.get(it.staff) in ("sound", "both"))
         if shaped:
             told["pressure"] = (f"{shaped} notes with a pressure shape after the stroke (aftertouch): what it does to the sound "

@@ -49,6 +49,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "reference" / "music"
 OUT = ROOT / "build" / "tutor-library"
+BOOK = ROOT / "reference" / "jazz_piano_book" / "data"     # the owner's copy, decoded (its README.txt): private
 
 MAX_PHRASE = 12     # notes; longer stretches are cut at a bar line or a long note
 MIN_NOTES = 6
@@ -771,12 +772,143 @@ def wyschnegradsky(path: Path):
         }
 
 
+# --- a teaching book: every figure as a short piece in two staves ---
+
+BOOK_TITLE = "The Jazz Piano Book (Mark Levine, 1989)"
+BOOK_KINDS = {"voicing": "voicings", "tune_excerpt": "a passage of a tune", "exercise": "an exercise", "example": "an example",
+              "scale": "a scale", "lick": "a lick (a melodic phrase)", "progression": "a progression"}
+
+
+def _book_level(chapter: int) -> int:
+    return 1 if chapter <= 3 else 2 if chapter <= 6 else 3 if chapter <= 10 else 4 if chapter <= 16 else 5
+
+
+def _book_bars(data: dict) -> tuple[list, list]:
+    """The figure's bars in the library's score format (`score_piece`), and as written (note names
+    as printed, with beats and fingers) for the tutor to read. A tied note continues the same note
+    before it: that one is held longer, nothing is struck again. "free" bars (charts without a
+    metre) last as long as their notes."""
+    bars, written = [], []
+    open_notes: dict[tuple[str, int], tuple[int, int]] = {}      # (staff, step) -> (bar index, event index) holding it
+    starts = 0.0
+    for bar in data.get("bars", []):
+        time_text = str(bar.get("time") or "4/4")
+        ends = [float(e["beat"]) - 1.0 + float(e.get("dur") or 0) for events in bar["staves"].values() for e in events]
+        if "/" in time_text:
+            num, _, den = time_text.partition("/")
+            length = 4.0 * float(num) / float(den or 4)
+        else:
+            length = max(ends, default=4.0)
+        length = round(max(length, 0.25), 4)
+        staves: dict[str, list] = {}
+        spelled: dict[str, list] = {}       # per staff, parallel to its events: {step: the name as printed}
+        fingers, chords_here = [], [[round(float(c["beat"]) - 1.0, 4), c["symbol"]] for c in data.get("chords", []) if c["bar"] == bar["n"]]
+        shown: list = []
+        for staff, events in bar["staves"].items():
+            kept = staves.setdefault(staff, [])
+            names = spelled.setdefault(staff, [])
+            for e in events:
+                if e.get("rest") or not e.get("notes"):
+                    continue
+                beat, dur = round(float(e["beat"]) - 1.0, 4), round(float(e["dur"]), 4)
+                fresh = []
+                for n in e["notes"]:
+                    if not isinstance(n.get("step"), int):
+                        continue
+                    if n.get("tied") and (staff, n["step"]) in open_notes:
+                        bi, ei = open_notes[(staff, n["step"])]
+                        held = bars[bi]["staves"][staff][ei] if bi < len(bars) else kept[ei]
+                        start_of_held = (sum(b["length"] for b in bars[:bi]) if bi < len(bars) else starts) + held[0]
+                        held[1] = round(max(held[1], starts + beat + dur - start_of_held), 4)
+                        continue
+                    fresh.append(n)
+                    if n.get("finger"):
+                        fingers.append({"staff": staff, "beat": beat, "step": n["step"], "finger": n["finger"]})
+                if fresh:
+                    steps = sorted({n["step"] for n in fresh})
+                    kept.append([beat, dur, steps])
+                    names.append({str(n["step"]): n["name"] for n in fresh})
+                    for st in steps:
+                        open_notes[(staff, st)] = (len(bars), len(kept) - 1)
+                    shown.append({"hand": "right" if staff == "upper" else "left", "beat": round(beat + 1, 3), "beats": dur,
+                                  "notes": " ".join(n["name"] + (f" (finger {n['finger']})" if n.get("finger") else "") for n in fresh)})
+                for n in e["notes"]:
+                    if n.get("tied") and isinstance(n.get("step"), int):
+                        shown.append({"hand": "right" if staff == "upper" else "left", "beat": round(beat + 1, 3), "beats": dur,
+                                      "notes": n["name"] + " held on (tied)"})
+        for key in list(open_notes):        # a note can only be tied to the bar it ended in or the one before
+            if open_notes[key][0] < len(bars) - 1:
+                del open_notes[key]
+        out = {"n": bar["n"], "time": time_text if "/" in time_text else f"{length:g}/4", "length": length, "staves": staves,
+               "spelled": spelled}
+        if fingers:
+            out["fingers"] = fingers
+        if chords_here:
+            out["chords"] = chords_here
+        bars.append(out)
+        shown.sort(key=lambda x: (x["beat"], x["hand"] != "right"))
+        written.append({"bar": bar["n"], "time": time_text, **({"chords": " ".join(f"{c[1]} (beat {c[0] + 1:g})" for c in chords_here)}
+                                                              if chords_here else {}), "notes": shown})
+        starts += length
+    return bars, written
+
+
+def book_pieces(folder: Path):
+    """Every transcribed figure of the book (`data/fig_*.json`, checked note by note) as a piece of
+    tradition "book": id "book/3-1" for Figure 3-1, "book/p282-1" for an unnumbered example on pdf
+    page 282. It plays like any piece in two staves (play_score); `book` keeps what the figure is
+    for, the chapter's aims and the book's own statements on that page, in this project's words."""
+    if not (folder / "index.json").exists():
+        return
+    outline = json.loads((folder / "outline.json").read_text(encoding="utf-8"))
+    chapters = {c["number"]: c for c in outline.get("chapters", []) if isinstance(c.get("number"), int)}
+    concepts = json.loads((folder / "concepts.json").read_text(encoding="utf-8")) if (folder / "concepts.json").exists() else []
+    offset = 9                          # book page = pdf page - 9
+    for entry in json.loads((folder / "index.json").read_text(encoding="utf-8")):
+        path = folder / entry["file"]
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not data.get("bars"):
+            continue
+        bars, written = _book_bars(data)
+        if not any(events for b in bars for events in b["staves"].values()):
+            continue
+        fig = data["figure"].replace("Figure ", "").strip()
+        if not re.match(r"^p?\d+-\d+$", fig):
+            fig = _slug(fig)
+        data["chapter"] = data.get("chapter") or {"number": 0, "title": "appendix"}
+        chap_no = data["chapter"]["number"] if isinstance(data["chapter"].get("number"), int) else 0
+        chap = chapters.get(chap_no, {})
+        said = [c["statement"] for c in concepts if c.get("page") == data["page"]]
+        book = {"figure": data["figure"], "page": data["book_page"], "pdf_page": data["page"], "order": data["order"],
+                "chapter": {"number": chap_no, "title": data["chapter"]["title"], "teaches": chap.get("teaches", ""),
+                            "afterwards": chap.get("able_to", "")},
+                "kind": data["kind"], "shows": data.get("shows", ""), "trains": data.get("trains", ""), "practise": data.get("practise", ""),
+                "hands": data.get("hands", ""), "tune": data.get("tune", ""), "key": data.get("key", ""),
+                "chords": " | ".join(f"bar {c['bar']} beat {c['beat']:g}: {c['symbol']}" for c in data.get("chords", [])),
+                "remarks": data.get("note", ""), "on_this_page": said[:6], "written": written}
+        title = f"{data['figure']}: {data['title']}"
+        yield {
+            "id": f"book/{fig}", "title": title, "tradition": "book", "mode": data.get("key", ""),
+            "form": f"{BOOK_KINDS.get(data['kind'], data['kind'])}, page {data['book_page']}, chapter {chap_no} ({data['chapter']['title']})"
+                    + (f", tune {data['tune']}" if data.get("tune") else ""),
+            "meter": bars[0]["time"], "composer": data.get("tune", ""), "level": _book_level(chap_no), "tuning": 12,
+            "source": f"{BOOK_TITLE}, {data['figure']}, page {data['book_page']}; transcribed {data.get('status', '')}",
+            "licence": "the owner's copy; private use", "notes": [], "theory": {}, "phrases": [], "score": bars, "bars": len(bars),
+            "tempi": [], "book": book, "figure": fig, "page": data["book_page"], "chapter": chap_no, "kind": data["kind"],
+        }
+
+
 # --- build ---
 
 INDEX_FIELDS = ("id", "title", "tradition", "mode", "form", "meter", "composer", "level", "tuning", "source", "licence")
 
 
-def build(source: Path = SOURCE, out: Path = OUT) -> dict:
+def build(source: Path = SOURCE, out: Path = OUT, book: Path | None = None) -> dict:
+    """`book`: the decoded teaching book; by default the owner's copy, when building from the default source."""
+    if book is None and source == SOURCE:
+        book = BOOK
     out.mkdir(parents=True, exist_ok=True)
     index: list[dict] = []
     counts: dict[str, int] = {}
@@ -796,6 +928,9 @@ def build(source: Path = SOURCE, out: Path = OUT) -> dict:
                     entry["bars"] = piece.get("bars", 0)
                 if piece.get("checked"):
                     entry["checked"] = piece["checked"]["grade"]
+                for k in ("figure", "page", "chapter", "kind"):        # the book: found by figure, page, chapter, kind
+                    if k in piece:
+                        entry[k] = piece[k]
                 if piece["tradition"] == "jazz" and piece.get("outline"):      # the form as players name it, to search by
                     entry["structure"] = "12-bar blues" if piece["outline"].get("blues") else piece["outline"]["form"]
                     if piece["outline"]["bars"] != entry.get("bars"):
@@ -827,6 +962,8 @@ def build(source: Path = SOURCE, out: Path = OUT) -> dict:
         write("jazz-melodies", sheets)
     if any((source / relative).exists() for relative, *_ in SCORES) or (source / "wyschnegradsky" / "preludes.json").exists():
         write("scores", scores(source))
+    if book is not None and (book / "index.json").exists():
+        write("book", book_pieces(book))
     (out / "index.json").write_text(json.dumps(index, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return counts
 
